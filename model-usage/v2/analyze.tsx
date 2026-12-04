@@ -39,6 +39,8 @@ import { CopiedFlash } from "../wlib/src/ui/copied-flash"
 import { buildAnalyzeExport, buildAnalyzeExportData, ANALYZE_EXPORT_FORMATS } from "../helpers/export/analyze"
 import { PLUGIN_NAME, PLUGIN_VERSION } from "../version"
 import { toLegacyMessages } from "./message-adapter"
+import { loadFamilyUsage, modelStatsFromBreakdown } from "./family-data"
+import type { FamilyTotals } from "../db"
 
 /**
  * Namespaced v2 command id. Every v2 plugin command lives under the
@@ -179,6 +181,7 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
   const [switchesCount, setSwitchesCount] = createSignal<number>(0)
   const [compactionSummary, setCompactionSummary] = createSignal<CompactionSummary | null>(null)
   const [sessionCost, setSessionCost] = createSignal<number>(0)
+  const [familyTotals, setFamilyTotals] = createSignal<FamilyTotals | null>(null)
   const [hotspotResults, setHotspotResults] = createSignal<FormattedHotspotResult[]>([])
   const [expandedHotspotIndex, setExpandedHotspotIndex] = createSignal<number | null>(null)
   const [copiedFlash, setCopiedFlash] = createSignal<boolean>(false)
@@ -310,6 +313,7 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
 
       if (messages.length === 0) {
         lastSignature = signature
+        setFamilyTotals(null)
         setLoading(false)
         return
       }
@@ -320,6 +324,18 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
 
       const data = analyzeSessionMessages(messages, sessionID, serverSnapshot, baselineTokens, finalSystemOverride)
       lastSignature = signature
+
+      // Authoritative family aggregates (DB) are the base for model stats and
+      // session cost; the in-memory analysis above remains the fallback when
+      // the database is unavailable or the session is absent there.
+      const family = loadFamilyUsage(sessionID)
+      if (family) {
+        if (family.breakdown.length > 0) {
+          data.modelStats = modelStatsFromBreakdown(family.breakdown)
+        }
+        data.sessionCost = family.totals.cost
+      }
+      setFamilyTotals(family?.totals ?? null)
 
       setRawSystemText(data.rawSystemText)
       setRawToolDefsText(data.rawToolDefsText)
@@ -738,7 +754,14 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
                   return <text fg={muted}>No model usage data.</text>
                 }
 
-                const { sortedStats, totalModelTokens } = computeModelsTabLayout(stats)
+                const { sortedStats } = computeModelsTabLayout(stats)
+                // Raw token total: aggregate context (input + cache read) +
+                // cache write + output. Reasoning is displayed separately
+                // because it overlaps output on most providers.
+                const totalModelTokens = sortedStats.reduce(
+                  (sum, m) => sum + (m.peakInputTokens ?? 0) + (m.cacheWrite ?? 0) + (m.outputTokens ?? 0),
+                  0,
+                )
 
                 return (
                   <box paddingBottom={1}>
@@ -746,7 +769,7 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
                     <text> </text>
                     <box flexDirection="column" gap={1}>
                       {sortedStats.map((m, i) => {
-                        const modelTokens = m.peakInputTokens + m.outputTokens
+                        const modelTokens = (m.peakInputTokens ?? 0) + (m.cacheWrite ?? 0) + (m.outputTokens ?? 0)
                         const pct = totalModelTokens > 0 ? (modelTokens / totalModelTokens) * 100 : 0
                         const hitRate = calcCacheHitRate(m.cacheRead, m.inputTokens)
 
@@ -756,6 +779,9 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
                         ]
                         if (hitRate !== null) {
                           parts.push(`cache ${hitRate}% (${fmt(m.cacheRead)} read, ${fmt(m.cacheWrite)} write)`)
+                        }
+                        if ((m.reasoningTokens ?? 0) > 0) {
+                          parts.push(`✦ ${fmt(m.reasoningTokens ?? 0)} reasoning`)
                         }
                         parts.push(`${pct.toFixed(1)}% tokens`)
                         if (m.cost > 0) {
@@ -807,6 +833,21 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
                         <text fg={fg}><b>Session cost</b>: {fmtCost(cost)}</text>
                       </box>
                     )}
+
+                    {(() => {
+                      const t = familyTotals()
+                      if (!t) return null
+                      return (
+                        <box flexDirection="column" gap={0}>
+                          <text> </text>
+                          <text fg={fg}><b>Token accounting</b></text>
+                          <text fg={muted}>
+                            billed {fmt(t.tokensInput)} · cached {fmt(t.tokensCacheRead)} · write {fmt(t.tokensCacheWrite)} · reasoning {fmt(t.tokensReasoning)} · output {fmt(t.tokensOutput)}
+                          </text>
+                          <text fg={muted}>total {fmt(t.tokens)} tokens across {t.sessionCount} {t.sessionCount === 1 ? "session" : "sessions"}</text>
+                        </box>
+                      )
+                    })()}
 
                     {(() => {
                       if (!comp || comp.count === 0) return null

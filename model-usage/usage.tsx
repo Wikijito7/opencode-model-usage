@@ -21,7 +21,7 @@ import { fmt, fmtCost, fmtCostPerMillion, buildBar, fmtCompact, formatPercentDif
 import type { UsageData, ModelUsage } from "./types"
 import { getEarliestUsageDate, fetchRawRows, queryUsage, queryDailyTotals, fetchRootSessionTimestamps, queryTopSessions, type PeriodStats, type TopSession } from "./db"
 import { openAnalyze } from "./analyze"
-import { sortModels, costPerMillion, type ModelSortKey } from "./helpers/models"
+import { sortModels, costPerMillion, modelTokenTotal, type ModelSortKey } from "./helpers/models"
 import { makeScrollState } from "./wlib/src/core/scroll"
 import { registerDialogKeyLayer, type KeyBinding } from "./wlib/src/core/keys"
 import { buildHelpRows } from "./wlib/src/core/help"
@@ -35,7 +35,7 @@ import { resolveThemeColors } from "./wlib/src/core/theme"
 import { toggleSessionSort, clampScrollTop } from "./helpers/session-sort"
 
 import { MS_PER_DAY, CACHE_TTL_MS, PREFETCH_DELAY_MS, type CachePeriod, getMonthCache, flushDiskSave, updateMonthCache, getCachedEarliestTs, setCachedEarliestTs, getCachedMonths, findNullCountMonths } from "./cache"
-import { type Granularity, buildHierarchy, findPreviousPeriodTotal, computeTrendSeries, modelCacheKey, prefetchTarget } from "./usage-domain"
+import { type Granularity, type TrendsMode, buildHierarchy, findPreviousPeriodTotal, computeTrendSeries, modelCacheKey, prefetchTarget, resolveTrendsMode } from "./usage-domain"
 import { PLUGIN_NAME, PLUGIN_VERSION } from "./version"
 
 export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
@@ -98,6 +98,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
           const [sortKey, setSortKey] = createSignal<ModelSortKey>("tokens")
           const [periodStats, setPeriodStats] = createSignal<PeriodStats | null>(null)
           const [showTrends, setShowTrends] = createSignal(false)
+          const [trendsMode, setTrendsMode] = createSignal<TrendsMode>(resolveTrendsMode(process.env.OPENCODE_MODEL_USAGE_TRENDS_MODE))
           const [showHelp, setShowHelp] = createSignal(false)
           const [sessionView, setSessionView] = createSignal(false)
           const [topSessions, setTopSessions] = createSignal<TopSession[]>([])
@@ -107,11 +108,6 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
             const r = queryDailyTotals(db, s, e)
             return "error" in r ? [] : r
           }
-          const computeTrends = () => computeTrendSeries(granularity(), Date.now(), getMonthCache, fetchDailyTotals)
-          const trendSeries = createMemo(() => {
-            if (!showTrends()) return null
-            return computeTrends()
-          })
           const scroll = makeScrollState(createSignal)
 
           const scrollSessionIntoView = () => {
@@ -151,6 +147,22 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
               return { startMs, endMs, label }
             }
           }
+
+          // Trends follow the live clock by default; in "lock" mode the window
+          // is anchored to the currently selected period so older periods
+          // rewind it.
+          const computeTrends = () => {
+            const { startMs, endMs } = computeWindow()
+            return computeTrendSeries(granularity(), Date.now(), getMonthCache, fetchDailyTotals, {
+              mode: trendsMode(),
+              periodStartMs: startMs,
+              periodEndMs: endMs,
+            })
+          }
+          const trendSeries = createMemo(() => {
+            if (!showTrends()) return null
+            return computeTrends()
+          })
 
           const [viewState, setViewState] = createSignal<"loading" | "error" | UsageData>("loading")
           const [errorMsg, setErrorMsg] = createSignal<string>("")
@@ -253,7 +265,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
             const usageData = usageResult
             modelCache.set(modelCacheKey(gran, startMs), usageData)
             setViewState(usageData)
-            computeAndSetDiff(startMs, usageData.totalInput + usageData.totalOutput)
+            computeAndSetDiff(startMs, usageData.totalInput + usageData.totalOutput + usageData.totalCacheRead + usageData.totalCacheWrite)
             if (!hasLoadedOnce()) setHasLoadedOnce(true)
 
             scheduleHierarchyBuild(startMs, endMs, gran)
@@ -279,7 +291,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
               const cachedModelData = modelCache.get(cacheKey)
               if (cachedModelData) {
                 setViewState(cachedModelData)
-                const currentTotal = cachedModelData.totalInput + cachedModelData.totalOutput
+                const currentTotal = cachedModelData.totalInput + cachedModelData.totalOutput + cachedModelData.totalCacheRead + cachedModelData.totalCacheWrite
                 computeAndSetDiff(startMs, currentTotal)
                 if (!hasLoadedOnce()) setHasLoadedOnce(true)
                 return
@@ -296,12 +308,15 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                   models,
                   totalInput: fileCached.inputTokens,
                   totalOutput: fileCached.outputTokens,
+                  totalCacheRead: fileCached.cacheReadTokens ?? 0,
+                  totalCacheWrite: fileCached.cacheWriteTokens ?? 0,
+                  totalReasoning: fileCached.reasoningTokens ?? 0,
                   totalCost: fileCached.totalCost,
                 }
                 setViewState(data)
                 modelCache.set(cacheKey, data)
 
-                const currentTotal = fileCached.inputTokens + fileCached.outputTokens
+                const currentTotal = data.totalInput + data.totalOutput + data.totalCacheRead + data.totalCacheWrite
                 computeAndSetDiff(startMs, currentTotal)
 
                 if (!hasLoadedOnce()) setHasLoadedOnce(true)
@@ -321,12 +336,15 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                   models,
                   totalInput: period.inputTokens,
                   totalOutput: period.outputTokens,
+                  totalCacheRead: period.cacheReadTokens ?? 0,
+                  totalCacheWrite: period.cacheWriteTokens ?? 0,
+                  totalReasoning: period.reasoningTokens ?? 0,
                   totalCost: period.totalCost,
                 }
                 setViewState(data)
                 modelCache.set(cacheKey, data)
 
-                const currentTotal = period.inputTokens + period.outputTokens
+                const currentTotal = data.totalInput + data.totalOutput + data.totalCacheRead + data.totalCacheWrite
                 computeAndSetDiff(startMs, currentTotal)
 
                 // Prefill adjacent model cache from hierarchy (sync, no DB)
@@ -347,6 +365,9 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                       models: adjPeriod.models,
                       totalInput: adjPeriod.inputTokens,
                       totalOutput: adjPeriod.outputTokens,
+                      totalCacheRead: adjPeriod.cacheReadTokens ?? 0,
+                      totalCacheWrite: adjPeriod.cacheWriteTokens ?? 0,
+                      totalReasoning: adjPeriod.reasoningTokens ?? 0,
                       totalCost: adjPeriod.totalCost,
                     })
                   }
@@ -388,6 +409,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
             { key: "m",        cmd: "usage.toggleMode",  desc: "Mode" },
             { key: "o",        cmd: "usage.toggleSort",  desc: "Sort" },
             { key: "g",        cmd: "usage.trends",      desc: "Trends" },
+            { key: "l",        cmd: "usage.toggleTrendsLock", desc: "Lock trends" },
             { key: "s",        cmd: "usage.toggleSessionView", desc: "Session View" },
             { key: "enter",    cmd: "usage.openSession",  desc: "Open Session" },
             { key: "e",        cmd: "usage.export",      desc: "Export" },
@@ -438,6 +460,10 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
             }
             if (key === "g") {
               setShowTrends(v => !v)
+              return true
+            }
+            if (key === "l") {
+              setTrendsMode(m => (m === "follow" ? "lock" : "follow"))
               return true
             }
             if (key === "h") {
@@ -659,6 +685,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                   { name: "usage.toggleMode",  title: "Toggle Mode",    run: async () => { handleKey("m") } },
                   { name: "usage.toggleSort",  title: "Toggle Sort",    run: async () => { handleKey("o") } },
                   { name: "usage.trends",      title: "Toggle Trends",    run: async () => { handleKey("g") } },
+                  { name: "usage.toggleTrendsLock", title: "Toggle Trends Lock", run: async () => { handleKey("l") } },
                   { name: "usage.toggleSessionView", title: "Toggle Session View", run: async () => { handleKey("s") } },
                   { name: "usage.openSession", title: "Open Session", run: async () => { handleKey("enter") } },
                   { name: "usage.export",      title: "Export",         run: async () => { handleKey("e") } },
@@ -748,9 +775,9 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                   ) : (
                     (() => {
                       const data = viewState() as UsageData
-                      const { models, totalInput, totalOutput, totalCost } = data
+                      const { models, totalInput, totalOutput, totalCacheRead, totalCacheWrite, totalCost } = data
                       const sortedModels = sortModels(models, sortKey())
-                      const totalTokens = totalInput + totalOutput
+                      const totalTokens = totalInput + totalOutput + totalCacheRead + totalCacheWrite
                       const moneySort = sortKey() === "cost" || sortKey() === "price"
                       const shareTotal = moneySort ? totalCost : totalTokens
                       const hasCost = totalCost > 0
@@ -791,7 +818,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                             <text> </text>
                             <box flexDirection="row" gap={1}>
                               <text fg={fg}><b>Trends</b></text>
-                              <text fg={muted}>· {windowDesc}</text>
+                              <text fg={muted}>· {windowDesc} · {trendsMode() === "follow" ? "following now" : "locked to period"}</text>
                             </box>
                             <text> </text>
                             {series.values.map((v, i) => {
@@ -819,7 +846,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                           <text fg={fg}><b>Per Model</b> (top {models.length} · sorted by {sortKey()})</text>
                           <text> </text>
                           {sortedModels.map((m, i) => {
-                            const modelTokens = m.totalInput + m.totalOutput
+                            const modelTokens = modelTokenTotal(m)
                             const shareValue = moneySort ? m.totalCost : modelTokens
                             const pct = shareTotal > 0 ? (shareValue / shareTotal) * 100 : 0
                             const displayName = `${m.providerID}/${m.modelID}`

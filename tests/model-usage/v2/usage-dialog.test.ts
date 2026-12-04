@@ -101,6 +101,9 @@ mock.module(join(root, "db.ts"), () => ({
     dbState.topSessionCalls++
     return { sessions: [] }
   },
+  // analyze → family-data imports these from the (virtualized) DB boundary.
+  queryFamilyTotals: () => null,
+  queryFamilyModelBreakdown: () => [],
 }))
 
 mock.module(join(root, "v2", "backend.ts"), () => ({
@@ -111,11 +114,30 @@ mock.module(join(root, "v2", "backend.ts"), () => ({
   openUsageDatabase: () => ({ db: { close: () => {} }, error: null }),
 }))
 
+const scrollDims = {
+  scrollHeight: 1000,
+  clientHeight: 100,
+  scrollTop: 0,
+}
+
+function renderJsx(type: unknown, props: Record<string, unknown>) {
+  // The controller measures overflow through the scrollbox ref. The fake
+  // renderer never mounts, so invoke the ref itself with controllable metrics.
+  if (type === "scrollbox" && typeof props?.ref === "function") {
+    props.ref({
+      ...scrollDims,
+      scrollBy: () => {},
+      scrollTo: () => {},
+    })
+  }
+  return { type, props }
+}
+
 mock.module("@opentui/solid/jsx-dev-runtime", () => ({
   Fragment: Symbol("Fragment"),
-  jsxDEV: (type: unknown, props: Record<string, unknown>) => ({ type, props }),
-  jsx: (type: unknown, props: Record<string, unknown>) => ({ type, props }),
-  jsxs: (type: unknown, props: Record<string, unknown>) => ({ type, props }),
+  jsxDEV: renderJsx,
+  jsx: renderJsx,
+  jsxs: renderJsx,
 }))
 
 mock.module("@opentui/core", () => ({
@@ -155,6 +177,9 @@ beforeAll(async () => {
 
 beforeEach(() => {
   setSystemTime(new Date(NOW))
+  scrollDims.scrollHeight = 1000
+  scrollDims.clientHeight = 100
+  scrollDims.scrollTop = 0
   cacheState.cachedEarliest = null
   cacheState.cachedMonths = {}
   cacheState.monthCache.clear()
@@ -208,21 +233,28 @@ interface Harness {
   host: any
   context: any
   run: () => Promise<void>
+  runCommand: (name: string) => Promise<void>
   getTree: () => unknown
+  getRender: () => (() => unknown) | null
   close: () => void
   timers: Array<() => void>
+  timerDelays: number[]
   restore: () => void
 }
 
 function makeHarness(): Harness {
   let tree: unknown = null
+  let renderFn: (() => unknown) | null = null
   let closeCb: (() => void) | null = null
   let command: any = null
+  let keyLayer: any = null
   const timers: Array<() => void> = []
+  const timerDelays: number[] = []
 
   const originalSetTimeout = globalThis.setTimeout
-  globalThis.setTimeout = ((cb: () => void) => {
+  globalThis.setTimeout = ((cb: () => void, ms?: number) => {
     timers.push(cb)
+    timerDelays.push(ms ?? 0)
     return timers.length
   }) as unknown as typeof setTimeout
 
@@ -242,6 +274,7 @@ function makeHarness(): Harness {
     },
     dialog: {
       show: (render: () => unknown, onClose?: () => void) => {
+        renderFn = render
         tree = render()
         closeCb = onClose ?? null
       },
@@ -252,7 +285,10 @@ function makeHarness(): Harness {
       command = opts
       return () => {}
     },
-    keymapLayer: () => () => {},
+    keymapLayer: (config: unknown) => {
+      keyLayer = config
+      return () => {}
+    },
   }
 
   const context: any = {
@@ -268,9 +304,16 @@ function makeHarness(): Harness {
       if (!command) throw new Error("usage command was not registered")
       await command.run()
     },
+    runCommand: async (name: string) => {
+      const entry = keyLayer?.commands?.find((c: { name: string }) => c.name === name)
+      if (!entry) throw new Error(`command not registered: ${name}`)
+      await entry.run()
+    },
     getTree: () => tree,
+    getRender: () => renderFn,
     close: () => closeCb?.(),
     timers,
+    timerDelays,
     restore: () => {
       globalThis.setTimeout = originalSetTimeout
     },
@@ -350,6 +393,125 @@ describe("usage earliest timestamp", () => {
       h.close()
       h.restore()
     }
+  })
+})
+
+describe("usage trends lock", () => {
+  async function withHarness(fn: (h: Harness) => void | Promise<void>) {
+    const h = makeHarness()
+    try {
+      await fn(h)
+    } finally {
+      h.close()
+      h.restore()
+    }
+  }
+
+  it("shows follow mode by default and locks/unlocks with the l command", async () => {
+    dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
+    await withHarness(async (h) => {
+      await h.run()
+      await h.runCommand("usage.trends")
+
+      const render = h.getRender()
+      if (!render) throw new Error("render callback was not captured")
+      expect(collectText(render()).join("")).toContain("following now")
+
+      await h.runCommand("usage.toggleTrendsLock")
+      expect(collectText((h.getRender()!)()).join("")).toContain("locked to period")
+
+      await h.runCommand("usage.toggleTrendsLock")
+      expect(collectText((h.getRender()!)()).join("")).toContain("following now")
+    })
+  })
+
+  it("honors OPENCODE_MODEL_USAGE_TRENDS_MODE=lock on open", async () => {
+    const previous = process.env.OPENCODE_MODEL_USAGE_TRENDS_MODE
+    process.env.OPENCODE_MODEL_USAGE_TRENDS_MODE = "lock"
+    dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
+    try {
+      await withHarness(async (h) => {
+        await h.run()
+        await h.runCommand("usage.trends")
+        const render = h.getRender()
+        if (!render) throw new Error("render callback was not captured")
+        expect(collectText(render()).join("")).toContain("locked to period")
+      })
+    } finally {
+      if (previous === undefined) delete process.env.OPENCODE_MODEL_USAGE_TRENDS_MODE
+      else process.env.OPENCODE_MODEL_USAGE_TRENDS_MODE = previous
+    }
+  })
+})
+
+describe("usage overflow hints", () => {
+  async function withHarness(fn: (h: Harness) => void | Promise<void>) {
+    const h = makeHarness()
+    try {
+      await fn(h)
+    } finally {
+      h.close()
+      h.restore()
+    }
+  }
+
+  it("schedules a 50ms recheck after load, sort, trends, session view, and navigation", async () => {
+    dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
+    await withHarness(async (h) => {
+      await h.run()
+      // Run the delayed onMount pass so min-month offsets are populated and
+      // the left-arrow is actually allowed to navigate to an older month.
+      h.timers[h.timers.length - 1]()
+
+      const count50 = () => h.timerDelays.filter((ms) => ms === 50).length
+      const afterLoad = count50()
+      // A content transition always measures again on the next tick.
+      expect(afterLoad).toBeGreaterThanOrEqual(1)
+
+      await h.runCommand("usage.toggleSort")
+      expect(count50()).toBe(afterLoad + 1)
+
+      await h.runCommand("usage.trends")
+      expect(count50()).toBe(afterLoad + 2)
+
+      await h.runCommand("usage.toggleSessionView")
+      expect(count50()).toBe(afterLoad + 3)
+
+      await h.runCommand("usage.navLeft")
+      expect(count50()).toBe(afterLoad + 4)
+    })
+  })
+
+  it("shows more-below from the measured scrollbox, not the model count", async () => {
+    // One model row (the old heuristic required > 5 models) with tall content.
+    dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
+    await withHarness(async (h) => {
+      await h.run()
+      // Run the scheduled 50ms measurement with the ref installed.
+      for (let i = 0; i < h.timerDelays.length; i++) {
+        if (h.timerDelays[i] === 50) h.timers[i]()
+      }
+
+      const render = h.getRender()
+      if (!render) throw new Error("render callback was not captured")
+      expect(collectText(render()).join("")).toContain("▼ more below")
+    })
+  })
+
+  it("hides more-below when the measured content fits", async () => {
+    scrollDims.scrollHeight = 50
+    scrollDims.clientHeight = 100
+    dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
+    await withHarness(async (h) => {
+      await h.run()
+      for (let i = 0; i < h.timerDelays.length; i++) {
+        if (h.timerDelays[i] === 50) h.timers[i]()
+      }
+
+      const render = h.getRender()
+      if (!render) throw new Error("render callback was not captured")
+      expect(collectText(render()).join("")).not.toContain("▼ more below")
+    })
   })
 })
 

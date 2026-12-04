@@ -21,6 +21,8 @@ const ZERO_TOTALS = {
   peakInputTokens: 0,
   outputTokens: 0,
   cacheRead: 0,
+  cacheWrite: 0,
+  reasoningTokens: 0,
   nonCachedInput: 0,
   inputCost: 0,
   outputCost: 0,
@@ -263,12 +265,22 @@ describe("familyTotals prop", () => {
       config: "anthropic/claude",
       messages: [{ type: "assistant", tokens: { input: 1 } }],
     })
-    const injected = { ...ZERO_TOTALS, peakInputTokens: 111, outputTokens: 222, inputCost: 1.5, outputCost: 2.5 }
+    const injected = {
+      ...ZERO_TOTALS,
+      peakInputTokens: 111,
+      outputTokens: 222,
+      cacheWrite: 5,
+      reasoningTokens: 6,
+      inputCost: 1.5,
+      outputCost: 2.5,
+    }
     const text = collectText(render(harness, injected))
 
     expect(getComputeCalls()).toBe(0)
     expect(text.some((line) => line.includes("111 tokens"))).toBe(true)
     expect(text.some((line) => line.includes("222 tokens"))).toBe(true)
+    expect(text.some((line) => line.includes("5 cache write"))).toBe(true)
+    expect(text.some((line) => line.includes("6 reasoning"))).toBe(true)
     expect(text.some((line) => line.includes("$1.50"))).toBe(true)
     expect(text.some((line) => line.includes("$4.00"))).toBe(true)
   })

@@ -2,7 +2,16 @@ import { describe, it, expect, spyOn, beforeEach, afterEach } from "bun:test"
 import { type RawUsageRow, type DailyTotal } from "@model-usage/db"
 import * as fs from "node:fs"
 import { migrateV2Cache, CACHE_VERSION, MS_PER_DAY, scheduleDiskSave, flushDiskSave, updateMonthCache, findNullCountMonths, getCachedEarliestTs, setCachedEarliestTs, type CachePeriod } from "@model-usage/cache"
-import { computeUsageDataFromRows, buildHierarchy, computeTrendSeries } from "@model-usage/usage-domain"
+import {
+  computeUsageDataFromRows,
+  buildHierarchy,
+  computeTrendSeries,
+  resolveTrendsMode,
+  resolveTrendAnchor,
+  DEFAULT_TRENDS_MODE,
+  usageDataTotalTokens,
+  periodTotalTokens,
+} from "@model-usage/usage-domain"
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────────
 
@@ -14,6 +23,9 @@ function makeRow(overrides: Partial<RawUsageRow> = {}): RawUsageRow {
     cost: 0.01,
     input_tokens: 100,
     output_tokens: 50,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+    reasoning_tokens: 0,
     ...overrides,
   }
 }
@@ -144,7 +156,16 @@ describe("migrateV2Cache", () => {
     const model = result.months["123"].models![0]
     expect(model.providerID).toBe("openai")
     expect(model.modelID).toBe("gpt-4")
-    expect(Object.keys(model)).toEqual(["providerID", "modelID", "totalCost", "totalInput", "totalOutput"])
+    expect(Object.keys(model)).toEqual([
+      "providerID",
+      "modelID",
+      "totalCost",
+      "totalInput",
+      "totalOutput",
+      "totalCacheRead",
+      "totalCacheWrite",
+      "totalReasoning",
+    ])
   })
 
   it("handles missing models (null) without crashing", () => {
@@ -401,7 +422,7 @@ describe("computeUsageDataFromRows", () => {
     expect(result.totalCost).toBeCloseTo(0.06)
   })
 
-  it("skips rows without provider_id", () => {
+  it("excludes rows without provider_id from models but keeps them in the totals", () => {
     const rows = [
       makeRow({ provider_id: null, model_id: "gpt-4", input_tokens: 100, output_tokens: 50 }),
       makeRow({ provider_id: "openai", model_id: "gpt-4", input_tokens: 200, output_tokens: 100 }),
@@ -410,11 +431,11 @@ describe("computeUsageDataFromRows", () => {
     expect(result.models).toHaveLength(1)
     expect(result.models[0].totalInput).toBe(200)
     expect(result.models[0].totalOutput).toBe(100)
-    expect(result.totalInput).toBe(200)
-    expect(result.totalOutput).toBe(100)
+    expect(result.totalInput).toBe(300)
+    expect(result.totalOutput).toBe(150)
   })
 
-  it("skips rows without model_id", () => {
+  it("excludes rows without model_id from models but keeps them in the totals", () => {
     const rows = [
       makeRow({ model_id: null, provider_id: "openai", input_tokens: 100, output_tokens: 50 }),
       makeRow({ model_id: "gpt-4", provider_id: "openai", input_tokens: 200, output_tokens: 100 }),
@@ -423,8 +444,46 @@ describe("computeUsageDataFromRows", () => {
     expect(result.models).toHaveLength(1)
     expect(result.models[0].totalInput).toBe(200)
     expect(result.models[0].totalOutput).toBe(100)
-    expect(result.totalInput).toBe(200)
-    expect(result.totalOutput).toBe(100)
+    expect(result.totalInput).toBe(300)
+    expect(result.totalOutput).toBe(150)
+  })
+
+  it("aggregates cache read/write and reasoning per model and in the totals", () => {
+    const rows = [
+      makeRow({
+        provider_id: "openai", model_id: "gpt-4",
+        input_tokens: 100, output_tokens: 50,
+        cache_read_tokens: 30, cache_write_tokens: 10, reasoning_tokens: 20,
+      }),
+      makeRow({
+        provider_id: "openai", model_id: "gpt-4",
+        input_tokens: 200, output_tokens: 100,
+        cache_read_tokens: 70, cache_write_tokens: 40, reasoning_tokens: 30,
+      }),
+    ]
+    const result = computeUsageDataFromRows(rows)
+    const gpt = result.models[0]
+    expect(gpt.totalCacheRead).toBe(100)
+    expect(gpt.totalCacheWrite).toBe(50)
+    expect(gpt.totalReasoning).toBe(50)
+    expect(result.totalCacheRead).toBe(100)
+    expect(result.totalCacheWrite).toBe(50)
+    expect(result.totalReasoning).toBe(50)
+  })
+
+  it("sorts the display list by the raw total including cache tokens", () => {
+    const rows = [
+      // No cache → raw total 150.
+      makeRow({ provider_id: "a", model_id: "m1", input_tokens: 100, output_tokens: 50 }),
+      // Cache-heavy → raw total 400, must rank first.
+      makeRow({
+        provider_id: "b", model_id: "m2",
+        input_tokens: 10, output_tokens: 10,
+        cache_read_tokens: 300, cache_write_tokens: 80,
+      }),
+    ]
+    const result = computeUsageDataFromRows(rows)
+    expect(result.models.map((m) => m.modelID)).toEqual(["m2", "m1"])
   })
 
   it("sorts by total tokens descending", () => {
@@ -483,6 +542,9 @@ describe("updateMonthCache", () => {
       endMs: msFeb,
       inputTokens: 800,
       outputTokens: 200,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalCost: 0.1,
       messageCount: 0,
       sessionCount: 0,
@@ -497,6 +559,9 @@ describe("updateMonthCache", () => {
       endMs: Date.UTC(2010, 2, 1),
       inputTokens: 1000,
       outputTokens: 500,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalCost: 0.15,
       messageCount: 0,
       sessionCount: 0,
@@ -511,12 +576,58 @@ describe("updateMonthCache", () => {
     expect(periodFeb.change).toBe(50) // (1500-1000)/1000*100 = 50
   })
 
+  it("includes cache read/write tokens when comparing month totals", () => {
+    const msJan = Date.UTC(2011, 0, 1)
+    const msFeb = Date.UTC(2011, 1, 1)
+    const periodJan = {
+      startMs: msJan,
+      endMs: msFeb,
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 100,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalCost: 0.1,
+      messageCount: 0,
+      sessionCount: 0,
+      change: null as number | null,
+      lastUpdated: Date.now(),
+      weeks: null,
+      days: null,
+      models: null,
+    }
+    const periodFeb = {
+      startMs: msFeb,
+      endMs: Date.UTC(2011, 2, 1),
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalCost: 0.1,
+      messageCount: 0,
+      sessionCount: 0,
+      change: null as number | null,
+      lastUpdated: Date.now(),
+      weeks: null,
+      days: null,
+      models: null,
+    }
+    updateMonthCache(periodJan)
+    updateMonthCache(periodFeb)
+    // Jan raw total 250, Feb raw total 150 → -40%.
+    expect(periodFeb.change).toBe(-40)
+  })
+
   it("sets change to null when previous month not cached", () => {
     const period = {
       startMs: Date.UTC(2020, 5, 1),
       endMs: Date.UTC(2020, 6, 1),
       inputTokens: 500,
       outputTokens: 250,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalCost: 0.05,
       messageCount: 0,
       sessionCount: 0,
@@ -536,6 +647,9 @@ describe("updateMonthCache", () => {
       endMs: Date.UTC(2030, 3, 1),
       inputTokens: 600,
       outputTokens: 300,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalCost: 0.09,
       messageCount: 0,
       sessionCount: 0,
@@ -550,6 +664,9 @@ describe("updateMonthCache", () => {
       endMs: Date.UTC(2030, 3, 1),
       inputTokens: 1000,
       outputTokens: 500,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalCost: 0.15,
       messageCount: 0,
       sessionCount: 0,
@@ -564,6 +681,9 @@ describe("updateMonthCache", () => {
       endMs: Date.UTC(2030, 3, 8),
       inputTokens: 900,
       outputTokens: 450,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalCost: 0.12,
       messageCount: 0,
       sessionCount: 0,
@@ -578,6 +698,9 @@ describe("updateMonthCache", () => {
       endMs: Date.UTC(2030, 4, 1),
       inputTokens: 1500,
       outputTokens: 750,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalCost: 0.21,
       messageCount: 0,
       sessionCount: 0,
@@ -691,6 +814,35 @@ describe("buildHierarchy edge cases", () => {
       expect(day.models).toEqual([])
     }
   })
+
+  it("propagates cache read/write and reasoning through day, week, month and models", () => {
+    const rows = [
+      makeRow({
+        time_created: REF_MID_MONTH,
+        cache_read_tokens: 30,
+        cache_write_tokens: 10,
+        reasoning_tokens: 20,
+      }),
+    ]
+    const result = buildHierarchy(rows, [], REF_MONTH_START, REF_MONTH_END)
+
+    expect(result.cacheReadTokens).toBe(30)
+    expect(result.cacheWriteTokens).toBe(10)
+    expect(result.reasoningTokens).toBe(20)
+    expect(result.models![0].totalCacheRead).toBe(30)
+    expect(result.models![0].totalCacheWrite).toBe(10)
+    expect(result.models![0].totalReasoning).toBe(20)
+
+    const dayWithData = result.days!.find(d => d.cacheReadTokens > 0)!
+    expect(dayWithData.cacheReadTokens).toBe(30)
+    expect(dayWithData.cacheWriteTokens).toBe(10)
+    expect(dayWithData.reasoningTokens).toBe(20)
+
+    const weekWithData = result.weeks!.find(w => w.cacheReadTokens > 0)!
+    expect(weekWithData.cacheReadTokens).toBe(30)
+    expect(weekWithData.cacheWriteTokens).toBe(10)
+    expect(weekWithData.reasoningTokens).toBe(20)
+  })
 })
 
 // ─── Suite 8: computeTrendSeries ────────────────────────────────────────────────
@@ -715,6 +867,9 @@ describe("buildHierarchy edge cases", () => {
       endMs: startMs + MS_PER_DAY,
       inputTokens: input,
       outputTokens: output,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalCost: 0,
       messageCount: 0,
       sessionCount: 0,
@@ -735,6 +890,9 @@ describe("buildHierarchy edge cases", () => {
       endMs: Date.UTC(new Date(startMs).getUTCFullYear(), new Date(startMs).getUTCMonth() + 1, 1),
       inputTokens: input,
       outputTokens: output,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalCost: 0,
       messageCount: 0,
       sessionCount: 0,
@@ -802,7 +960,7 @@ describe("buildHierarchy edge cases", () => {
 
   it("peakWeekday returns null when every day total is zero", () => {
     const result = computeTrendSeries("day", NOW, () => undefined, () => [
-      { day_start: NOW - MS_PER_DAY, input_tokens: 0, output_tokens: 0, cost: 0 },
+      { day_start: NOW - MS_PER_DAY, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, cost: 0 },
     ])
     expect(result.peakWeekday).toBeNull()
   })
@@ -835,7 +993,7 @@ describe("buildHierarchy edge cases", () => {
       [julyStart, makeCachedMonth(julyStart, null)],
     ])
     const daily: DailyTotal[] = [
-      { day_start: NOW - MS_PER_DAY, input_tokens: 300, output_tokens: 200, cost: 0 },
+      { day_start: NOW - MS_PER_DAY, input_tokens: 300, output_tokens: 200, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, cost: 0 },
     ]
     let fetchCalls = 0
     const result = computeTrendSeries("day", NOW, ms => cache.get(ms), (s, e) => {
@@ -853,9 +1011,9 @@ describe("buildHierarchy edge cases", () => {
   it("aggregates input+output tokens into the correct weekly bucket (newest → oldest)", () => {
     // Current week is the week of Monday July 13 2026 → index 0 (current bucket).
     const julyDays: DailyTotal[] = [
-      { day_start: Date.UTC(2026, 6, 13), input_tokens: 100, output_tokens: 50, cost: 0 },  // 150
-      { day_start: Date.UTC(2026, 6, 14), input_tokens: 200, output_tokens: 100, cost: 0 }, // 300
-      { day_start: Date.UTC(2026, 6, 15), input_tokens: 10, output_tokens: 5, cost: 0 },    // 15
+      { day_start: Date.UTC(2026, 6, 13), input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, cost: 0 },  // 150
+      { day_start: Date.UTC(2026, 6, 14), input_tokens: 200, output_tokens: 100, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, cost: 0 }, // 300
+      { day_start: Date.UTC(2026, 6, 15), input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, cost: 0 },    // 15
     ]
     const result = computeTrendSeries("week", NOW, () => undefined, (s, e) =>
       julyDays.filter(r => r.day_start >= s && r.day_start < e)
@@ -868,6 +1026,146 @@ describe("buildHierarchy edge cases", () => {
     expect(result.labels[0]).toBe(
       new Date(getWeekMondayMs(NOW)).toLocaleString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })
     )
+  })
+
+  it("counts cache read/write tokens in cached day totals", () => {
+    const day = {
+      ...makeCachedDay(NOW - MS_PER_DAY, 100, 50),
+      cacheReadTokens: 30,
+      cacheWriteTokens: 20,
+    }
+    const juneStart = Date.UTC(2026, 5, 1)
+    const julyStart = Date.UTC(2026, 6, 1)
+    const cache = new Map<number, CachePeriod>([
+      [juneStart, makeCachedMonth(juneStart, [])],
+      [julyStart, makeCachedMonth(julyStart, [day])],
+    ])
+
+    const result = computeTrendSeries("day", NOW, ms => cache.get(ms), () => [])
+    const offset = Math.floor((NOW - day.startMs) / MS_PER_DAY)
+    // input + output + cache read + cache write = 200, cache more than doubles it.
+    expect(result.values[offset]).toBe(200)
+  })
+
+  it("counts cache read/write tokens from the fetchDaily fallback", () => {
+    const julyStart = Date.UTC(2026, 6, 1)
+    const cache = new Map<number, CachePeriod>([
+      [julyStart, makeCachedMonth(julyStart, null)],
+    ])
+    const daily: DailyTotal[] = [
+      {
+        day_start: NOW - MS_PER_DAY,
+        input_tokens: 100,
+        output_tokens: 50,
+        cache_read_tokens: 30,
+        cache_write_tokens: 20,
+        reasoning_tokens: 10,
+        cost: 0,
+      },
+    ]
+
+    const result = computeTrendSeries("day", NOW, ms => cache.get(ms), (s, e) =>
+      daily.filter(r => r.day_start >= s && r.day_start < e)
+    )
+    const offset = Math.floor((NOW - daily[0].day_start) / MS_PER_DAY)
+    expect(result.values[offset]).toBe(200)
+  })
+
+  it("lock mode anchors the trailing window to the selected period instead of now", () => {
+    const mayStart = Date.UTC(2026, 4, 1)
+    const result = computeTrendSeries("month", NOW, () => undefined, () => [], {
+      mode: "lock",
+      periodStartMs: mayStart,
+      periodEndMs: Date.UTC(2026, 5, 1),
+    })
+    expect(result.values).toHaveLength(12)
+    // Anchor is the last instant of May, so the newest month bucket is May.
+    expect(result.labels[0]).toBe(
+      new Date(Date.UTC(2026, 4, 1)).toLocaleString("en-US", { month: "short", year: "numeric", timeZone: "UTC" })
+    )
+  })
+
+  it("lock mode clamps the anchor to now for the current (or a future) period", () => {
+    const result = computeTrendSeries("month", NOW, () => undefined, () => [], {
+      mode: "lock",
+      periodStartMs: Date.UTC(2026, 6, 1),
+      periodEndMs: Date.UTC(2026, 7, 1),
+    })
+    expect(result.labels[0]).toBe(
+      new Date(Date.UTC(2026, 6, 1)).toLocaleString("en-US", { month: "short", year: "numeric", timeZone: "UTC" })
+    )
+  })
+
+  it("follow mode ignores the selected period bounds", () => {
+    const result = computeTrendSeries("month", NOW, () => undefined, () => [], {
+      mode: "follow",
+      periodStartMs: Date.UTC(2020, 0, 1),
+      periodEndMs: Date.UTC(2020, 1, 1),
+    })
+    expect(result.labels[0]).toBe(
+      new Date(Date.UTC(2026, 6, 1)).toLocaleString("en-US", { month: "short", year: "numeric", timeZone: "UTC" })
+    )
+  })
+})
+
+describe("trends follow/lock configuration", () => {
+  it("resolveTrendsMode defaults to follow for missing/unknown values", () => {
+    expect(DEFAULT_TRENDS_MODE).toBe("follow")
+    expect(resolveTrendsMode()).toBe("follow")
+    expect(resolveTrendsMode(null)).toBe("follow")
+    expect(resolveTrendsMode("")).toBe("follow")
+    expect(resolveTrendsMode("bogus")).toBe("follow")
+    expect(resolveTrendsMode("FOLLOW")).toBe("follow")
+  })
+
+  it("resolveTrendsMode recognizes lock case-insensitively with surrounding spaces", () => {
+    expect(resolveTrendsMode("lock")).toBe("lock")
+    expect(resolveTrendsMode("LOCK")).toBe("lock")
+    expect(resolveTrendsMode("  Lock  ")).toBe("lock")
+  })
+
+  it("resolveTrendAnchor follows now in follow mode", () => {
+    const now = Date.UTC(2026, 6, 15)
+    expect(resolveTrendAnchor("follow", now, Date.UTC(2026, 4, 1))).toBe(now)
+  })
+
+  it("resolveTrendAnchor pins to the period's last instant in lock mode", () => {
+    const now = Date.UTC(2026, 6, 15)
+    const end = Date.UTC(2026, 5, 1)
+    expect(resolveTrendAnchor("lock", now, end)).toBe(end - 1)
+  })
+
+  it("resolveTrendAnchor clamps lock mode to now and to the period start", () => {
+    const now = Date.UTC(2026, 6, 15)
+    // Future period end → cannot anchor in the future.
+    expect(resolveTrendAnchor("lock", now, Date.UTC(2027, 0, 1))).toBe(now)
+    // Degenerate/zero-width period → lower clamp wins.
+    const start = Date.UTC(2026, 5, 1)
+    expect(resolveTrendAnchor("lock", now, start, start)).toBe(start)
+  })
+
+  it("usageDataTotalTokens adds cache on top of input + output", () => {
+    expect(usageDataTotalTokens({
+      totalInput: 100,
+      totalOutput: 50,
+      totalCacheRead: 30,
+      totalCacheWrite: 20,
+    })).toBe(200)
+    expect(usageDataTotalTokens({
+      totalInput: 100,
+      totalOutput: 50,
+      totalCacheRead: undefined as unknown as number,
+      totalCacheWrite: undefined as unknown as number,
+    })).toBe(150)
+  })
+
+  it("periodTotalTokens adds cache on top of input + output", () => {
+    expect(periodTotalTokens({
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 30,
+      cacheWriteTokens: 20,
+    })).toBe(200)
   })
 })
 
@@ -885,6 +1183,9 @@ describe("findNullCountMonths", () => {
       endMs: Date.UTC(new Date(startMs).getUTCFullYear(), new Date(startMs).getUTCMonth() + 1, 1),
       inputTokens: 100,
       outputTokens: 50,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalCost: 0.01,
       messageCount: 10,
       sessionCount: 2,

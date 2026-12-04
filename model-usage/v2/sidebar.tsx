@@ -383,8 +383,8 @@ function UsageSidebar(props: UsageSidebarProps) {
   })
 
   const cacheHitRate = createMemo(() => {
-    const cacheRead = totals().cacheRead
-    const nonCached = totals().nonCachedInput
+    const cacheRead = totals().cacheRead ?? 0
+    const nonCached = totals().nonCachedInput ?? 0
     const total = cacheRead + nonCached
     if (total === 0) return null
     return Math.round((cacheRead / total) * 100)
@@ -402,8 +402,14 @@ function UsageSidebar(props: UsageSidebarProps) {
           {cacheHitRate() !== null ? (
             <text fg={fg}>{cacheHitRate() + "% cache hit"}</text>
           ) : null}
+          {(totals().cacheWrite ?? 0) > 0 ? (
+            <text fg={muted}>{"✎ " + (totals().cacheWrite ?? 0).toLocaleString() + " cache write"}</text>
+          ) : null}
+          {(totals().reasoningTokens ?? 0) > 0 ? (
+            <text fg={muted}>{"✦ " + (totals().reasoningTokens ?? 0).toLocaleString() + " reasoning"}</text>
+          ) : null}
           <text fg={fg}>
-            {"Total".padEnd(26) + "$" + (totals().inputCost + totals().outputCost).toFixed(2)}
+            {"Total".padEnd(26) + "$" + ((totals().inputCost ?? 0) + (totals().outputCost ?? 0)).toFixed(2)}
           </text>
           {isCopilotActive() ? (
             <>

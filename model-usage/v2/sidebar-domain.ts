@@ -15,6 +15,7 @@
  */
 
 import type { LegacyMessage } from "./message-adapter"
+import type { FamilyModelUsage, FamilyTotals } from "../db"
 import {
   getUsageColor,
   getProjectionColor,
@@ -70,12 +71,21 @@ export interface PricingEntry {
   input: number
   output: number
   cacheRead: number
+  cacheWrite: number
 }
 
 export interface SidebarTotals {
+  /** Largest context (input + cache read) observed; DB-derived totals use the aggregate. */
   peakInputTokens: number
+  /** Assistant output tokens (reasoning, when reported, is a subset). */
   outputTokens: number
+  /** Cached input (cache read) tokens. */
   cacheRead: number
+  /** Cache-write tokens. */
+  cacheWrite: number
+  /** Reasoning tokens (reported separately; overlaps output). */
+  reasoningTokens: number
+  /** Non-cached (billed) input tokens. */
   nonCachedInput: number
   inputCost: number
   outputCost: number
@@ -85,6 +95,8 @@ export const EMPTY_SIDEBAR_TOTALS: SidebarTotals = {
   peakInputTokens: 0,
   outputTokens: 0,
   cacheRead: 0,
+  cacheWrite: 0,
+  reasoningTokens: 0,
   nonCachedInput: 0,
   inputCost: 0,
   outputCost: 0,
@@ -114,6 +126,7 @@ export function toPricing(models: readonly ModelLike[] | undefined): PricingEntr
       input: tier.input ?? 0,
       output: tier.output ?? 0,
       cacheRead: tier.cache?.read ?? 0,
+      cacheWrite: tier.cache?.write ?? 0,
     })
   }
   return out
@@ -180,26 +193,29 @@ function splitAssistantCostWithLookup(
   modelID: string | undefined,
   lookup: PricingLookup,
   providerID?: string,
+  deltaCacheWrite = 0,
 ): { inputCost: number; outputCost: number } {
   const entry = findPricingInLookup(lookup, modelID, providerID)
   const inputPrice = entry?.input ?? 0
   const outputPrice = entry?.output ?? 0
   const cacheReadPrice = entry?.cacheRead ?? 0
+  const cacheWritePrice = entry?.cacheWrite ?? 0
 
   // Fall back to a token-proportional split only when the tier carries no
-  // pricing at all. A zero input/output price with a non-zero cache-read price
-  // (cache-read-only tier) is still pricing and must flow through the
+  // pricing at all. A zero input/output price with a non-zero cache price
+  // (cache-only tier) is still pricing and must flow through the
   // price-weighted split so its share is not silently ignored.
-  if (inputPrice === 0 && outputPrice === 0 && cacheReadPrice === 0) {
-    const totalTok = deltaInput + deltaCacheRead + deltaOutput
+  if (inputPrice === 0 && outputPrice === 0 && cacheReadPrice === 0 && cacheWritePrice === 0) {
+    const totalTok = deltaInput + deltaCacheRead + deltaCacheWrite + deltaOutput
     if (totalTok === 0) return { inputCost: 0, outputCost: 0 }
     return {
-      inputCost: (deltaCost * (deltaInput + deltaCacheRead)) / totalTok,
+      inputCost: (deltaCost * (deltaInput + deltaCacheRead + deltaCacheWrite)) / totalTok,
       outputCost: (deltaCost * deltaOutput) / totalTok,
     }
   }
 
-  const inputWeight = (deltaInput * inputPrice + deltaCacheRead * cacheReadPrice) / 1_000_000
+  const inputWeight =
+    (deltaInput * inputPrice + deltaCacheRead * cacheReadPrice + deltaCacheWrite * cacheWritePrice) / 1_000_000
   const outputWeight = (deltaOutput * outputPrice) / 1_000_000
   const totalWeight = inputWeight + outputWeight
   if (totalWeight === 0) return { inputCost: 0, outputCost: 0 }
@@ -225,6 +241,7 @@ export function splitAssistantCost(
   modelID: string | undefined,
   pricing: readonly PricingEntry[],
   providerID?: string,
+  deltaCacheWrite = 0,
 ): { inputCost: number; outputCost: number } {
   return splitAssistantCostWithLookup(
     deltaInput,
@@ -234,6 +251,7 @@ export function splitAssistantCost(
     modelID,
     buildPricingLookup(pricing),
     providerID,
+    deltaCacheWrite,
   )
 }
 
@@ -246,6 +264,8 @@ export function computeSidebarTotals(
   let peakInputTokens = 0
   let outputTokens = 0
   let cacheRead = 0
+  let cacheWrite = 0
+  let reasoningTokens = 0
   let nonCachedInput = 0
   let inputCost = 0
   let outputCost = 0
@@ -257,7 +277,9 @@ export function computeSidebarTotals(
     if (!tokens) continue
     const input = tokens.input ?? 0
     const read = tokens.cache?.read ?? 0
+    const write = tokens.cache?.write ?? 0
     const out = tokens.output ?? 0
+    const reasoning = tokens.reasoning ?? 0
     const cost = info.cost ?? 0
 
     const contextSize = input + read
@@ -265,16 +287,36 @@ export function computeSidebarTotals(
 
     outputTokens += out
     cacheRead += read
+    cacheWrite += write
+    reasoningTokens += reasoning
     nonCachedInput += input
 
     if (cost > 0) {
-      const split = splitAssistantCostWithLookup(input, read, out, cost, info.modelID, lookup, info.providerID)
+      const split = splitAssistantCostWithLookup(
+        input,
+        read,
+        out,
+        cost,
+        info.modelID,
+        lookup,
+        info.providerID,
+        write,
+      )
       inputCost += split.inputCost
       outputCost += split.outputCost
     }
   }
 
-  return { peakInputTokens, outputTokens, cacheRead, nonCachedInput, inputCost, outputCost }
+  return {
+    peakInputTokens,
+    outputTokens,
+    cacheRead,
+    cacheWrite,
+    reasoningTokens,
+    nonCachedInput,
+    inputCost,
+    outputCost,
+  }
 }
 
 /**
@@ -317,6 +359,8 @@ export function computeV2SidebarTotals(
   let peakInputTokens = 0
   let outputTokens = 0
   let cacheRead = 0
+  let cacheWrite = 0
+  let reasoningTokens = 0
   let nonCachedInput = 0
   let inputCost = 0
   let outputCost = 0
@@ -329,7 +373,9 @@ export function computeV2SidebarTotals(
     if (!tokens) continue
     const input = tokens.input ?? 0
     const read = tokens.cache?.read ?? 0
+    const write = tokens.cache?.write ?? 0
     const out = tokens.output ?? 0
+    const reasoning = tokens.reasoning ?? 0
     const cost = msg.cost ?? 0
 
     const contextSize = input + read
@@ -337,6 +383,8 @@ export function computeV2SidebarTotals(
 
     outputTokens += out
     cacheRead += read
+    cacheWrite += write
+    reasoningTokens += reasoning
     nonCachedInput += input
 
     if (cost > 0) {
@@ -348,26 +396,100 @@ export function computeV2SidebarTotals(
         msg.model?.id,
         lookup,
         msg.model?.providerID,
+        write,
       )
       inputCost += split.inputCost
       outputCost += split.outputCost
     }
   }
 
-  return { peakInputTokens, outputTokens, cacheRead, nonCachedInput, inputCost, outputCost }
+  return {
+    peakInputTokens,
+    outputTokens,
+    cacheRead,
+    cacheWrite,
+    reasoningTokens,
+    nonCachedInput,
+    inputCost,
+    outputCost,
+  }
 }
 
 /** Sum per-session totals (used across a root session's family). */
 export function sumSidebarTotals(list: readonly SidebarTotals[]): SidebarTotals {
   return list.reduce<SidebarTotals>(
     (acc, t) => ({
-      peakInputTokens: acc.peakInputTokens + t.peakInputTokens,
-      outputTokens: acc.outputTokens + t.outputTokens,
-      cacheRead: acc.cacheRead + t.cacheRead,
-      nonCachedInput: acc.nonCachedInput + t.nonCachedInput,
-      inputCost: acc.inputCost + t.inputCost,
-      outputCost: acc.outputCost + t.outputCost,
+      peakInputTokens: (acc.peakInputTokens ?? 0) + (t.peakInputTokens ?? 0),
+      outputTokens: (acc.outputTokens ?? 0) + (t.outputTokens ?? 0),
+      cacheRead: (acc.cacheRead ?? 0) + (t.cacheRead ?? 0),
+      cacheWrite: (acc.cacheWrite ?? 0) + (t.cacheWrite ?? 0),
+      reasoningTokens: (acc.reasoningTokens ?? 0) + (t.reasoningTokens ?? 0),
+      nonCachedInput: (acc.nonCachedInput ?? 0) + (t.nonCachedInput ?? 0),
+      inputCost: (acc.inputCost ?? 0) + (t.inputCost ?? 0),
+      outputCost: (acc.outputCost ?? 0) + (t.outputCost ?? 0),
     }),
     { ...EMPTY_SIDEBAR_TOTALS },
   )
+}
+
+/**
+ * Build sidebar totals from the authoritative DB family aggregates.
+ *
+ * `queryFamilyTotals` supplies billed/cached/cache-write/reasoning/output
+ * counts and cost; `queryFamilyModelBreakdown` supplies the per-model split
+ * used to divide cost into input vs output shards. Prices include cache-write
+ * tiers. When the split cannot be reconciled with the session cost (e.g. a
+ * family whose messages are not in the newer dataset), the cost is scaled to
+ * the session total so the sidebar never under/over-counts.
+ */
+export function sidebarTotalsFromFamily(
+  totals: FamilyTotals,
+  breakdown: readonly FamilyModelUsage[],
+  lookup: PricingLookup,
+): SidebarTotals {
+  let inputCost = 0
+  let outputCost = 0
+
+  for (const row of breakdown) {
+    if (row.cost <= 0) continue
+    const split = splitAssistantCostWithLookup(
+      row.tokensInput,
+      row.tokensCacheRead,
+      row.tokensOutput,
+      row.cost,
+      row.modelID ?? undefined,
+      lookup,
+      row.providerID ?? undefined,
+      row.tokensCacheWrite,
+    )
+    inputCost += split.inputCost
+    outputCost += split.outputCost
+  }
+
+  const splitTotal = inputCost + outputCost
+  if (totals.cost > 0) {
+    if (splitTotal > 0) {
+      const scale = totals.cost / splitTotal
+      inputCost *= scale
+      outputCost *= scale
+    } else {
+      const billedInput = totals.tokensInput + totals.tokensCacheRead + totals.tokensCacheWrite
+      const denom = billedInput + totals.tokensOutput
+      if (denom > 0) {
+        inputCost = (totals.cost * billedInput) / denom
+        outputCost = (totals.cost * totals.tokensOutput) / denom
+      }
+    }
+  }
+
+  return {
+    peakInputTokens: totals.tokensInput + totals.tokensCacheRead,
+    outputTokens: totals.tokensOutput,
+    cacheRead: totals.tokensCacheRead,
+    cacheWrite: totals.tokensCacheWrite,
+    reasoningTokens: totals.tokensReasoning,
+    nonCachedInput: totals.tokensInput,
+    inputCost,
+    outputCost,
+  }
 }

@@ -5,6 +5,7 @@ import {
   migrateV2Cache,
   migrateV3Cache,
   migrateV4Cache,
+  migrateV5Cache,
   getCachedEarliestTs,
   setCachedEarliestTs,
   flushDiskSave,
@@ -43,7 +44,7 @@ describe("migrateV3Cache", () => {
     expect(result.earliestTs).toBeNull()
   })
 
-  it("preserves months as a deep clone (mutating result does not mutate input)", () => {
+  it("preserves existing values and zero-fills the new cache-accounting fields", () => {
     const input = {
       months: {
         "123": {
@@ -55,7 +56,18 @@ describe("migrateV3Cache", () => {
     }
     const result = migrateV3Cache(input)
 
-    expect(result.months).toEqual(input.months)
+    expect(result.months["123"].inputTokens).toBe(100)
+    expect(result.months["123"].outputTokens).toBe(50)
+    expect(result.months["123"].cacheReadTokens).toBe(0)
+    expect(result.months["123"].cacheWriteTokens).toBe(0)
+    expect(result.months["123"].reasoningTokens).toBe(0)
+    expect(result.months["123"].models![0]).toMatchObject({
+      providerID: "openai",
+      modelID: "gpt-4",
+      totalCacheRead: 0,
+      totalCacheWrite: 0,
+      totalReasoning: 0,
+    })
 
     // Mutate the returned object deeply.
     result.months["123"].inputTokens = 999
@@ -132,7 +144,7 @@ describe("migrateV2Cache v4 shape", () => {
 // ─── Suite 3: migrateV4Cache ────────────────────────────────────────────────
 
 describe("migrateV4Cache", () => {
-  it("returns version === CACHE_VERSION (5)", () => {
+  it("returns version === CACHE_VERSION (6)", () => {
     const result = migrateV4Cache({ months: {} })
     expect(result.version).toBe(CACHE_VERSION)
   })
@@ -199,8 +211,18 @@ describe("migrateV4Cache", () => {
 
     expect(result.months["123"].inputTokens).toBe(100)
     expect(result.months["123"].totalCost).toBe(1.25)
+    expect(result.months["123"].cacheReadTokens).toBe(0)
+    expect(result.months["123"].cacheWriteTokens).toBe(0)
+    expect(result.months["123"].reasoningTokens).toBe(0)
     expect(result.months["123"].models).toEqual([
-      { providerID: "openai", modelID: "gpt-4", totalCost: 1.25 },
+      {
+        providerID: "openai",
+        modelID: "gpt-4",
+        totalCost: 1.25,
+        totalCacheRead: 0,
+        totalCacheWrite: 0,
+        totalReasoning: 0,
+      },
     ])
     expect(result.months["123"].weeks![0].inputTokens).toBe(60)
     expect(result.months["123"].weeks![0].totalCost).toBe(0.75)
@@ -221,11 +243,22 @@ describe("migrateV4Cache", () => {
     }
     const result = migrateV4Cache(input)
 
-    // Migration sets messageCount/sessionCount to null but keeps the rest.
-    expect(result.months["123"]).toEqual({
+    // Migration sets messageCount/sessionCount to null and zero-fills the new
+    // cache-accounting fields while keeping the rest.
+    expect(result.months["123"]).toMatchObject({
       ...input.months["123"],
       messageCount: null,
       sessionCount: null,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+    })
+    expect(result.months["123"].models![0]).toMatchObject({
+      providerID: "openai",
+      modelID: "gpt-4",
+      totalCacheRead: 0,
+      totalCacheWrite: 0,
+      totalReasoning: 0,
     })
 
     // Mutate the returned object deeply.
@@ -255,6 +288,149 @@ describe("migrateV4Cache", () => {
 
     const nonNumberTs = migrateV4Cache({ months: {}, earliestTs: "bogus" })
     expect(nonNumberTs.earliestTs).toBeNull()
+  })
+})
+
+// ─── Suite 3b: migrateV5Cache (v5 → v6 cache accounting) ───────────────────
+
+describe("migrateV5Cache", () => {
+  it("returns version === CACHE_VERSION (6)", () => {
+    expect(migrateV5Cache({ months: {} }).version).toBe(CACHE_VERSION)
+    expect(CACHE_VERSION).toBe(6)
+  })
+
+  it("zero-fills cache-accounting fields on month, week, and day periods", () => {
+    const input = {
+      months: {
+        "1000": {
+          inputTokens: 100,
+          outputTokens: 50,
+          weeks: [
+            {
+              inputTokens: 60,
+              outputTokens: 30,
+              days: [{ inputTokens: 20, outputTokens: 10 }],
+            },
+          ],
+          days: [{ inputTokens: 20, outputTokens: 10 }],
+        },
+      },
+    }
+    const result = migrateV5Cache(input)
+    const month = result.months["1000"]
+
+    expect(month.cacheReadTokens).toBe(0)
+    expect(month.cacheWriteTokens).toBe(0)
+    expect(month.reasoningTokens).toBe(0)
+    expect(month.weeks![0].cacheReadTokens).toBe(0)
+    expect(month.weeks![0].cacheWriteTokens).toBe(0)
+    expect(month.weeks![0].reasoningTokens).toBe(0)
+    expect(month.weeks![0].days![0].cacheReadTokens).toBe(0)
+    expect(month.days![0].cacheWriteTokens).toBe(0)
+  })
+
+  it("zero-fills model cache/reasoning totals without dropping existing model data", () => {
+    const input = {
+      months: {
+        "1000": {
+          models: [
+            {
+              providerID: "openai",
+              modelID: "gpt-4",
+              totalCost: 0.5,
+              totalInput: 100,
+              totalOutput: 50,
+            },
+          ],
+          weeks: [
+            {
+              models: [
+                { providerID: "anthropic", modelID: "claude", totalCost: 1, totalInput: 10, totalOutput: 5 },
+              ],
+            },
+          ],
+        },
+      },
+    }
+    const result = migrateV5Cache(input)
+    const monthModel = result.months["1000"].models![0]
+    const weekModel = result.months["1000"].weeks![0].models![0]
+
+    expect(monthModel).toEqual({
+      providerID: "openai",
+      modelID: "gpt-4",
+      totalCost: 0.5,
+      totalInput: 100,
+      totalOutput: 50,
+      totalCacheRead: 0,
+      totalCacheWrite: 0,
+      totalReasoning: 0,
+    })
+    expect(weekModel.totalCacheRead).toBe(0)
+    expect(weekModel.totalCacheWrite).toBe(0)
+    expect(weekModel.totalReasoning).toBe(0)
+  })
+
+  it("preserves real cache/reasoning values already present in a v5 snapshot", () => {
+    const input = {
+      months: {
+        "1000": {
+          inputTokens: 100,
+          outputTokens: 50,
+          cacheReadTokens: 70,
+          cacheWriteTokens: 30,
+          reasoningTokens: 12,
+          models: [
+            {
+              providerID: "openai",
+              modelID: "gpt-4",
+              totalCacheRead: 7,
+              totalCacheWrite: 3,
+              totalReasoning: 2,
+            },
+          ],
+        },
+      },
+    }
+    const result = migrateV5Cache(input)
+    expect(result.months["1000"].cacheReadTokens).toBe(70)
+    expect(result.months["1000"].cacheWriteTokens).toBe(30)
+    expect(result.months["1000"].reasoningTokens).toBe(12)
+    expect(result.months["1000"].models![0]).toMatchObject({
+      totalCacheRead: 7,
+      totalCacheWrite: 3,
+      totalReasoning: 2,
+    })
+  })
+
+  it("preserves a numeric earliestTs and normalizes a missing/non-numeric one to null", () => {
+    expect(migrateV5Cache({ months: {}, earliestTs: 123 }).earliestTs).toBe(123)
+    expect(migrateV5Cache({ months: {} }).earliestTs).toBeNull()
+    expect(migrateV5Cache({ months: {}, earliestTs: "nope" }).earliestTs).toBeNull()
+  })
+
+  it("deep-clones (mutating the result does not mutate input)", () => {
+    const input = {
+      months: {
+        "1000": {
+          inputTokens: 10,
+          models: [{ providerID: "p", modelID: "m" }],
+          weeks: [{ days: [{ inputTokens: 1 }] }],
+        },
+      },
+    }
+    const result = migrateV5Cache(input)
+    result.months["1000"].inputTokens = 999
+    result.months["1000"].models![0].modelID = "mutated"
+    result.months["1000"].weeks![0].days![0].inputTokens = 999
+
+    expect(input.months["1000"].inputTokens).toBe(10)
+    expect(input.months["1000"].models![0].modelID).toBe("m")
+    expect(input.months["1000"].weeks![0].days![0].inputTokens).toBe(1)
+  })
+
+  it("handles missing months without throwing", () => {
+    expect(migrateV5Cache({ version: 5 }).months).toEqual({})
   })
 })
 
@@ -315,6 +491,9 @@ describe("findNullCountMonths", () => {
       endMs: 2_000_000,
       inputTokens: 0,
       outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
       totalCost: 0,
       messageCount: 100,
       sessionCount: 50,

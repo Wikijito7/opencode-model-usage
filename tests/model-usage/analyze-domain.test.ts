@@ -99,6 +99,28 @@ describe("analyzeSessionMessages", () => {
     expect(sysCat!.name).toMatch(/server/)
   })
 
+  it("records reasoning tokens in modelStats separately from output", () => {
+    const result = analyzeSessionMessages(
+      [
+        makeUserMessage("hello"),
+        makeAssistantMessage(
+          { input: 100, output: 50, cache: { read: 10, write: 5 }, reasoning: 20 },
+          "hi there",
+        ),
+      ],
+      "reasoning-session",
+      null,
+      null,
+    )
+
+    const stat = result.modelStats[0]
+    expect(stat.reasoningTokens).toBe(20)
+    // Reasoning overlaps output on most providers, so output is untouched.
+    expect(stat.outputTokens).toBe(50)
+    expect(stat.cacheRead).toBe(10)
+    expect(stat.cacheWrite).toBe(5)
+  })
+
   // ─── 2. Telemetry only (no server snapshot) ──────────────────────────────
   it("falls back to telemetry estimate when server snapshot is null", () => {
     const userMsg = makeUserMessage("Hello, how are you?")

@@ -266,6 +266,14 @@ No single credential is required, and the plugin can run without any of them
     entry, or the cookie below — until it has been authenticated itself
   - `OPENCODE_GO_AUTH_COOKIE` — legacy browser auth cookie; only used when no Bearer key is available, and additionally requires `OPENCODE_GO_WORKSPACE_ID` to scrape the workspace Go page. Accepts either a value-only auth cookie or a full `Cookie` header.
 
+## Trends follow/lock
+
+The `/usage` trends chart **follows** the live clock by default: the trailing
+window always ends at the current instant. Set
+`OPENCODE_MODEL_USAGE_TRENDS_MODE=lock` to anchor the window to the selected
+month/week/day instead, so navigating to an older period rewinds the whole
+series. Press `l` inside the dialog to toggle the mode at runtime.
+
 ## Debug
 
 Set `OPENCODE_COPILOT_DEBUG=true` to enable plugin debug logs (written to `model-usage/logs/`). Set `OPENCODE_WLIB_DEBUG=true` to enable logging from the shared `wlib` helpers.

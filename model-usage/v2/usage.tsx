@@ -28,7 +28,7 @@ import { fmt, fmtCost, fmtCostPerMillion, buildBar, fmtCompact, formatPercentDif
 import type { UsageData } from "../types"
 import { getEarliestUsageDate, fetchRawRows, queryUsage, queryDailyTotals, fetchRootSessionTimestamps, queryTopSessions, type PeriodStats, type TopSession } from "../db"
 import { openAnalyze } from "./analyze"
-import { sortModels, costPerMillion, type ModelSortKey } from "../helpers/models"
+import { sortModels, costPerMillion, modelTokenTotal, type ModelSortKey } from "../helpers/models"
 import { makeScrollState } from "../wlib/src/core/scroll"
 import { registerDialogKeyLayer, type KeyBinding } from "../wlib/src/core/keys"
 import { registerSlashCommand } from "../wlib/src/core/command"
@@ -45,7 +45,7 @@ import { toggleSessionSort, clampScrollTop } from "../helpers/session-sort"
 import { SQLITE_DB_PATH, SQLITE_FALLBACK_NOTE, sqliteDbStatus, selectUsageBackend, openUsageDatabase } from "./backend"
 
 import { MS_PER_DAY, CACHE_TTL_MS, PREFETCH_DELAY_MS, type CachePeriod, getMonthCache, flushDiskSave, updateMonthCache, getCachedEarliestTs, setCachedEarliestTs, getCachedMonths, findNullCountMonths } from "../cache"
-import { type Granularity, buildHierarchy, findPreviousPeriodTotal, computeTrendSeries, modelCacheKey, prefetchTarget } from "../usage-domain"
+import { type Granularity, type TrendsMode, buildHierarchy, computeUsageDataFromRows, findPreviousPeriodTotal, computeTrendSeries, modelCacheKey, prefetchTarget, resolveTrendsMode, usageDataTotalTokens } from "../usage-domain"
 import { PLUGIN_NAME, PLUGIN_VERSION } from "../version"
 
 export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
@@ -137,6 +137,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
       const [sortKey, setSortKey] = createSignal<ModelSortKey>("tokens")
       const [periodStats, setPeriodStats] = createSignal<PeriodStats | null>(null)
       const [showTrends, setShowTrends] = createSignal(false)
+      const [trendsMode, setTrendsMode] = createSignal<TrendsMode>(resolveTrendsMode(process.env.OPENCODE_MODEL_USAGE_TRENDS_MODE))
       const [showHelp, setShowHelp] = createSignal(false)
       const [sessionView, setSessionView] = createSignal(false)
       const [topSessions, setTopSessions] = createSignal<TopSession[]>([])
@@ -146,12 +147,18 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         const r = queryDailyTotals(db, s, e)
         return "error" in r ? [] : r
       }
-      const computeTrends = () => computeTrendSeries(granularity(), Date.now(), getMonthCache, fetchDailyTotals)
-      const trendSeries = createMemo(() => {
-        if (!showTrends()) return null
-        return computeTrends()
-      })
       const scroll = makeScrollState(createSignal)
+
+      // Content height is only measurable after the scrollbox has rendered the
+      // new view, so every content transition re-checks overflow on the next
+      // tick (same 50ms cadence the analyze dialog uses). Without this the
+      // more-above/more-below hints are derived from stale measurements.
+      const scheduleOverflowCheck = () => {
+        setTimeout(() => {
+          if (cleanedUp) return
+          scroll.checkOverflow()
+        }, 50)
+      }
 
       const scrollSessionIntoView = () => {
         const el = scroll.scrollRef
@@ -191,13 +198,30 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         }
       }
 
+      // Trends follow the live clock by default; in "lock" mode the window is
+      // anchored to the currently selected period so older periods rewind it.
+      const computeTrends = () => {
+        const { startMs, endMs } = computeWindow()
+        return computeTrendSeries(granularity(), Date.now(), getMonthCache, fetchDailyTotals, {
+          mode: trendsMode(),
+          periodStartMs: startMs,
+          periodEndMs: endMs,
+        })
+      }
+      const trendSeries = createMemo(() => {
+        if (!showTrends()) return null
+        return computeTrends()
+      })
+
       const [viewState, setViewState] = createSignal<"loading" | "error" | UsageData>("loading")
       const [errorMsg, setErrorMsg] = createSignal<string>("")
       const [hasLoadedOnce, setHasLoadedOnce] = createSignal(false)
       const [diffInfo, setDiffInfo] = createSignal<{ arrow: string; text: string }>({ arrow: "\u2014", text: "\u2014" })
 
       const modelCache = new Map<string, UsageData>()
-      const buildingMonths = new Set<number>()
+      // Week/day views are built directly from raw rows (no month hierarchy),
+      // so their session/message counts are cached alongside the model data.
+      const statsCache = new Map<string, PeriodStats>()
       const prefetching = new Set<string>()
 
       // One-at-a-time backfill queue: the null-count months must not all scan
@@ -246,38 +270,47 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         const sessionTimes = "error" in sessResult ? [] : sessResult
         const period = buildHierarchy(rowsResult, sessionTimes, monthStart, monthEnd)
         updateMonthCache(period)
+        const stats = resolvePeriodStats(monthStart, "month")
+        if (stats) statsCache.set(modelCacheKey("month", monthStart), stats)
+        return usageDataFromPeriod(period)
+      }
+
+      /**
+       * Convert a cached period (month, week or day) into the dialog's
+       * `UsageData`, including the cache/reasoning accounting fields.
+       */
+      function usageDataFromPeriod(period: CachePeriod): UsageData {
         return {
           models: period.models ?? [],
           totalInput: period.inputTokens,
           totalOutput: period.outputTokens,
+          totalCacheRead: period.cacheReadTokens ?? 0,
+          totalCacheWrite: period.cacheWriteTokens ?? 0,
+          totalReasoning: period.reasoningTokens ?? 0,
           totalCost: period.totalCost,
         }
       }
 
-      function buildAndCacheMonth(monthStart: number, monthEnd: number): boolean {
-        return buildMonthData(monthStart, monthEnd) !== null
+      /**
+       * Build a week/day view from a SINGLE raw-row scan (plus one cheap
+       * session scan). This replaces the old `queryUsage` + hierarchy build,
+       * which scanned the same message rows twice.
+       */
+      function buildPeriodData(startMs: number, endMs: number, gran: Granularity): UsageData | null {
+        if (!db) return null
+        const rowsResult = fetchRawRows(db, startMs, endMs)
+        if ("error" in rowsResult) return null
+        const usage = computeUsageDataFromRows(rowsResult)
+        const sessResult = fetchRootSessionTimestamps(db, startMs, endMs)
+        const sessionTimes = "error" in sessResult ? [] : sessResult
+        const stats = { sessions: sessionTimes.length, messages: rowsResult.length }
+        statsCache.set(modelCacheKey(gran, startMs), stats)
+        setPeriodStats(stats)
+        return usage
       }
 
-      function scheduleHierarchyBuild(startMs: number, endMs: number, gran: Granularity) {
-        const d = new Date(startMs)
-        const monthStart = gran === "month" ? startMs : Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)
-        const monthEnd = gran === "month" ? endMs : Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1)
-        if (buildingMonths.has(monthStart)) return
-        buildingMonths.add(monthStart)
-        setTimeout(() => {
-          if (cleanedUp || !db) {
-            buildingMonths.delete(monthStart)
-            return
-          }
-          try {
-            if (buildAndCacheMonth(monthStart, monthEnd)) {
-              const current = computeWindow()
-              setPeriodStats(resolvePeriodStats(current.startMs, granularity()))
-            }
-          } finally {
-            buildingMonths.delete(monthStart)
-          }
-        }, 0)
+      function buildAndCacheMonth(monthStart: number, monthEnd: number): boolean {
+        return buildMonthData(monthStart, monthEnd) !== null
       }
 
       function runNextBackfill() {
@@ -291,7 +324,9 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
             if (cleanedUp || !db) return
             if (buildAndCacheMonth(next.startMs, next.endMs)) {
               const current = computeWindow()
-              setPeriodStats(resolvePeriodStats(current.startMs, granularity()))
+              const gran = granularity()
+              const stats = resolvePeriodStats(current.startMs, gran) ?? statsCache.get(modelCacheKey(gran, current.startMs)) ?? null
+              setPeriodStats(stats)
             }
           } finally {
             backfillQueued.delete(next.startMs)
@@ -343,23 +378,29 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         if (!db) return
 
         // Month view: one row scan produces both the model totals and the
-        // cached hierarchy (weeks/days/message+session counts). Previously
-        // `queryUsage` then `fetchRawRows` + `fetchRootSessionTimestamps`
-        // scanned the same month three times.
-        if (gran === "month") {
-          const monthData = buildMonthData(startMs, endMs)
-          if (monthData) {
-            modelCache.set(modelCacheKey(gran, startMs), monthData)
-            setViewState(monthData)
+        // cached hierarchy (weeks/days/message+session counts). Week/day views
+        // get the same single-scan treatment via `buildPeriodData` below
+        // instead of `queryUsage` + a second hierarchy scan.
+        const usageData = gran === "month"
+          ? buildMonthData(startMs, endMs)
+          : buildPeriodData(startMs, endMs, gran)
+
+        if (usageData) {
+          modelCache.set(modelCacheKey(gran, startMs), usageData)
+          setViewState(usageData)
+          if (gran === "month") {
             setPeriodStats(resolvePeriodStats(startMs, gran))
-            computeAndSetDiff(startMs, monthData.totalInput + monthData.totalOutput)
-            if (!hasLoadedOnce()) setHasLoadedOnce(true)
-            schedulePrefetch(startMs, endMs, gran)
-            return
           }
-          // Fall through: `queryUsage` surfaces a readable error on failure.
+          computeAndSetDiff(startMs, usageDataTotalTokens(usageData))
+          if (!hasLoadedOnce()) setHasLoadedOnce(true)
+          // Month prefetch is cheap and useful; week/day views intentionally
+          // stay a single scan (no background `queryUsage` over the same rows).
+          if (gran === "month") schedulePrefetch(startMs, endMs, gran)
+          scheduleOverflowCheck()
+          return
         }
 
+        // Month build failed: `queryUsage` surfaces a readable error on failure.
         const usageResult = queryUsage(db, startMs, endMs)
         if ("error" in usageResult) {
           if (!background) {
@@ -369,14 +410,13 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
           }
           return
         }
-        const usageData = usageResult
-        modelCache.set(modelCacheKey(gran, startMs), usageData)
-        setViewState(usageData)
-        computeAndSetDiff(startMs, usageData.totalInput + usageData.totalOutput)
+        const fallbackData = usageResult
+        modelCache.set(modelCacheKey(gran, startMs), fallbackData)
+        setViewState(fallbackData)
+        computeAndSetDiff(startMs, usageDataTotalTokens(fallbackData))
         if (!hasLoadedOnce()) setHasLoadedOnce(true)
-
-        scheduleHierarchyBuild(startMs, endMs, gran)
-        schedulePrefetch(startMs, endMs, gran)
+        if (gran === "month") schedulePrefetch(startMs, endMs, gran)
+        scheduleOverflowCheck()
       }
 
       function refreshInBackground(startMs: number, endMs: number, gran: Granularity) {
@@ -390,17 +430,18 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         const { startMs, endMs } = computeWindow()
         const gran = granularity()
         loadSessionData()
-        const cachedStats = resolvePeriodStats(startMs, gran)
-        setPeriodStats(cachedStats)
         const cacheKey = modelCacheKey(gran, startMs)
+        const cachedStats = resolvePeriodStats(startMs, gran) ?? statsCache.get(cacheKey) ?? null
+        setPeriodStats(cachedStats)
 
         if (!forceRefresh) {
           const cachedModelData = modelCache.get(cacheKey)
           if (cachedModelData) {
             setViewState(cachedModelData)
-            const currentTotal = cachedModelData.totalInput + cachedModelData.totalOutput
+            const currentTotal = usageDataTotalTokens(cachedModelData)
             computeAndSetDiff(startMs, currentTotal)
             if (!hasLoadedOnce()) setHasLoadedOnce(true)
+            scheduleOverflowCheck()
             return
           }
         }
@@ -408,23 +449,18 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         if (!forceRefresh && gran === "month") {
           const fileCached = getMonthCache(startMs)
           if (fileCached) {
-            const models = fileCached.models ?? []
             const isCurrent = isCurrentMonth(startMs)
             const isStale = isCurrent && (Date.now() - fileCached.lastUpdated) >= CACHE_TTL_MS
-            const data: UsageData = {
-              models,
-              totalInput: fileCached.inputTokens,
-              totalOutput: fileCached.outputTokens,
-              totalCost: fileCached.totalCost,
-            }
+            const data = usageDataFromPeriod(fileCached)
             setViewState(data)
             modelCache.set(cacheKey, data)
 
-            const currentTotal = fileCached.inputTokens + fileCached.outputTokens
+            const currentTotal = usageDataTotalTokens(data)
             computeAndSetDiff(startMs, currentTotal)
 
             if (!hasLoadedOnce()) setHasLoadedOnce(true)
             if (isStale) refreshInBackground(startMs, endMs, gran)
+            scheduleOverflowCheck()
             return
           }
         } else if (!forceRefresh && (gran === "week" || gran === "day")) {
@@ -433,19 +469,13 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
           const periodList = gran === "week" ? monthCached?.weeks : monthCached?.days
           const period = periodList?.find(p => p.startMs === startMs)
           if (period) {
-            const models = period.models ?? []
             const isCurrent = gran === "week" ? weekOffset() === 0 : dayOffset() === 0
             const isStale = isCurrent && (Date.now() - period.lastUpdated) >= CACHE_TTL_MS
-            const data: UsageData = {
-              models,
-              totalInput: period.inputTokens,
-              totalOutput: period.outputTokens,
-              totalCost: period.totalCost,
-            }
+            const data = usageDataFromPeriod(period)
             setViewState(data)
             modelCache.set(cacheKey, data)
 
-            const currentTotal = period.inputTokens + period.outputTokens
+            const currentTotal = usageDataTotalTokens(data)
             computeAndSetDiff(startMs, currentTotal)
 
             const periodMs = gran === "week" ? 7 * MS_PER_DAY : MS_PER_DAY
@@ -461,17 +491,13 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                 adjPeriod = adjList2?.find(p => p.startMs === nextStart)
               }
               if (adjPeriod) {
-                modelCache.set(nextKey, {
-                  models: adjPeriod.models,
-                  totalInput: adjPeriod.inputTokens,
-                  totalOutput: adjPeriod.outputTokens,
-                  totalCost: adjPeriod.totalCost,
-                })
+                modelCache.set(nextKey, usageDataFromPeriod(adjPeriod))
               }
             }
 
             if (!hasLoadedOnce()) setHasLoadedOnce(true)
             if (isStale) refreshInBackground(startMs, endMs, gran)
+            scheduleOverflowCheck()
             return
           }
         }
@@ -499,6 +525,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         { key: "m",        cmd: "usage.toggleMode",  desc: "Mode" },
         { key: "o",        cmd: "usage.toggleSort",  desc: "Sort" },
         { key: "g",        cmd: "usage.trends",      desc: "Trends" },
+        { key: "l",        cmd: "usage.toggleTrendsLock", desc: "Lock trends" },
         { key: "s",        cmd: "usage.toggleSessionView", desc: "Session View" },
         { key: "enter",    cmd: "usage.openSession",  desc: "Open Session" },
         { key: "e",        cmd: "usage.export",      desc: "Export" },
@@ -560,6 +587,12 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         }
         if (key === "g") {
           setShowTrends(v => !v)
+          scroll.scrollToTop()
+          scheduleOverflowCheck()
+          return true
+        }
+        if (key === "l") {
+          setTrendsMode(m => (m === "follow" ? "lock" : "follow"))
           return true
         }
         if (key === "h") {
@@ -614,6 +647,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
               : dayOffset() === 0
           if (isCurrent) {
             modelCache.delete(modelCacheKey(gran, startMs))
+            statsCache.delete(modelCacheKey(gran, startMs))
             loadData(true)
           }
           return true
@@ -679,11 +713,14 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
           } else {
             setSortKey(k => k === "tokens" ? "cost" : k === "cost" ? "price" : "tokens")
           }
+          scheduleOverflowCheck()
           return true
         }
         if (key === "s") {
           setSessionView(v => !v)
+          scroll.scrollToTop()
           loadSessionData()
+          scheduleOverflowCheck()
           return true
         }
         if (key === "enter" && sessionView()) {
@@ -767,6 +804,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
               { name: "usage.toggleMode",  title: "Toggle Mode",    run: async () => { handleKey("m") } },
               { name: "usage.toggleSort",  title: "Toggle Sort",    run: async () => { handleKey("o") } },
               { name: "usage.trends",      title: "Toggle Trends",    run: async () => { handleKey("g") } },
+              { name: "usage.toggleTrendsLock", title: "Toggle Trends Lock", run: async () => { handleKey("l") } },
               { name: "usage.toggleSessionView", title: "Toggle Session View", run: async () => { handleKey("s") } },
               { name: "usage.openSession", title: "Open Session", run: async () => { handleKey("enter") } },
               { name: "usage.export",      title: "Export",         run: async () => { handleKey("e") } },
@@ -818,13 +856,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
               </box>
               <text fg={muted}>esc</text>
             </box>
-            {(() => {
-              const data = viewState()
-              const hasOverflow = data && typeof data === "object" && !("error" in data) && data.models.length > 5
-              return (
-                <text fg={muted}>{hasOverflow && scroll.isScrolled() ? "\u25b2 more above" : " "}</text>
-              )
-            })()}
+            <text fg={muted}>{scroll.hasOverflow() && scroll.isScrolled() ? "\u25b2 more above" : " "}</text>
             <scrollbox ref={(el) => scroll.scrollRef = el} maxHeight={dialogSizing().maxHeight} scrollbarOptions={{ visible: false }}>
               {viewState() === "loading" ? (
                 <text fg={muted}>Loading usage data{"\u2026"}</text>
@@ -861,13 +893,13 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
               ) : (
                 (() => {
                   const data = viewState() as UsageData
-                  const { models, totalInput, totalOutput, totalCost } = data
+                  const { models, totalInput, totalOutput, totalCacheRead, totalCacheWrite, totalReasoning, totalCost } = data
                   const sortedModels = sortModels(models, sortKey())
-                  const totalTokens = totalInput + totalOutput
+                  const totalTokens = usageDataTotalTokens(data)
                   const moneySort = sortKey() === "cost" || sortKey() === "price"
                   const shareTotal = moneySort ? totalCost : totalTokens
                   const hasCost = totalCost > 0
-                  const emptyResult = models.length === 0
+                  const emptyResult = models.length === 0 && totalTokens === 0
                   const trends = showTrends()
 
                   const summary = (
@@ -877,8 +909,11 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                         if (d.text === "\u2014") return ""
                         return `  ${d.arrow} ${d.text}`
                       })()}</text>
-                      <text fg={muted}>  {"\u2191"} Input:  {fmt(totalInput)} tokens</text>
-                      <text fg={muted}>  {"\u2193"} Output: {fmt(totalOutput)} tokens</text>
+                      <text fg={muted}>  {"\u2191"} Billed input: {fmt(totalInput)} tokens</text>
+                      <text fg={muted}>  {"\u25ce"} Cached read:  {fmt(totalCacheRead ?? 0)} tokens</text>
+                      <text fg={muted}>  {"\u270e"} Cache write:  {fmt(totalCacheWrite ?? 0)} tokens</text>
+                      <text fg={muted}>  {"\u2726"} Reasoning:    {fmt(totalReasoning ?? 0)} tokens</text>
+                      <text fg={muted}>  {"\u2193"} Output:       {fmt(totalOutput)} tokens</text>
                       {totalTokens > 0 && !hasCost && (
                         // OpenCode v2 stores the endpoint-reported cost and
                         // treats a reported zero as authoritative, so
@@ -912,7 +947,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                         <text> </text>
                         <box flexDirection="row" gap={1}>
                           <text fg={fg}><b>Trends</b></text>
-                          <text fg={muted}>· {windowDesc}</text>
+                          <text fg={muted}>· {windowDesc} · {trendsMode() === "follow" ? "following now" : "locked to period"}</text>
                         </box>
                         <text> </text>
                         {series.values.map((v, i) => {
@@ -940,13 +975,20 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                       <text fg={fg}><b>Per Model</b> (top {models.length} · sorted by {sortKey()})</text>
                       <text> </text>
                       {sortedModels.map((m, i) => {
-                        const modelTokens = m.totalInput + m.totalOutput
+                        const modelTokens = modelTokenTotal(m)
                         const shareValue = moneySort ? m.totalCost : modelTokens
                         const pct = shareTotal > 0 ? (shareValue / shareTotal) * 100 : 0
                         const displayName = `${m.providerID}/${m.modelID}`
                         const modelHasCost = m.totalCost > 0
                         const cpm = costPerMillion(m)
                         const eff = cpm === null ? "" : (m.totalCost === 0 ? " \u00b7 free" : ` \u00b7 ${fmtCostPerMillion(cpm)}`)
+                        const breakdown = [
+                          `↑ ${fmt(m.totalInput ?? 0)}`,
+                          `◎ ${fmt(m.totalCacheRead ?? 0)}`,
+                          `✎ ${fmt(m.totalCacheWrite ?? 0)}`,
+                          `✦ ${fmt(m.totalReasoning ?? 0)}`,
+                          `↓ ${fmt(m.totalOutput ?? 0)}`,
+                        ].join("  ")
                         return (
                           <box key={m.providerID + "/" + m.modelID} flexDirection="column" gap={1}>
                             <text fg={fg}>{i + 1}. {displayName}</text>
@@ -955,6 +997,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                                 ? `${fmt(modelTokens)} tokens${modelHasCost ? ` \u2014 ${fmtCost(m.totalCost)}` : ""} (${pct.toFixed(1)}%)${eff}`
                                 : `${fmt(modelTokens)} tokens (${pct.toFixed(1)}%)${modelHasCost ? ` \u2014 ${fmtCost(m.totalCost)}` : ""}${eff}`}
                             </text>
+                            <text fg={muted}>{breakdown}</text>
                             <text fg={fg}>{buildBar(pct, 50)}</text>
                             {i < models.length - 1 && <text> </text>}
                           </box>
@@ -965,13 +1008,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                 })()
               )}
             </scrollbox>
-            {(() => {
-              const data = viewState()
-              const hasOverflow = data && typeof data === "object" && !("error" in data) && data.models.length > 5
-              return (
-                <text fg={muted}>{hasOverflow && !scroll.isAtBottom() ? "\u25bc more below" : " "}</text>
-              )
-            })()}
+            <text fg={muted}>{scroll.hasOverflow() && !scroll.isAtBottom() ? "\u25bc more below" : " "}</text>
             {hasLoadedOnce() && (
               <box flexDirection="row" gap={1}>
                 {sessionView() ? (

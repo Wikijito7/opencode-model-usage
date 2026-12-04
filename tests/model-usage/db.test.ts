@@ -219,6 +219,37 @@ describe("fetchRawRows", () => {
     expect(rows[1].cost).toBeCloseTo(0.08, 6)
   })
 
+  it("exposes cache read/write and reasoning tokens from the message payload", () => {
+    insertMessage(setup.dbPath, REFERENCE, {
+      role: "assistant", modelID: "gpt-4", providerID: "copilot",
+      cost: 0.05,
+      tokens: {
+        input: 100,
+        output: 50,
+        cache: { read: 30, write: 10 },
+        reasoning: 20,
+      },
+    })
+
+    const rows = fetchRawRows(setup.dbPath, REFERENCE - 1, REFERENCE + 86_400_000) as RawUsageRow[]
+    expect(rows).toHaveLength(1)
+    expect(rows[0].cache_read_tokens).toBe(30)
+    expect(rows[0].cache_write_tokens).toBe(10)
+    expect(rows[0].reasoning_tokens).toBe(20)
+  })
+
+  it("normalizes missing cache/reasoning values to 0", () => {
+    insertMessage(setup.dbPath, REFERENCE, {
+      role: "assistant", modelID: "gpt-4", providerID: "copilot",
+      cost: 0.05, tokens: { input: 100, output: 50 },
+    })
+
+    const rows = fetchRawRows(setup.dbPath, REFERENCE - 1, REFERENCE + 86_400_000) as RawUsageRow[]
+    expect(rows[0].cache_read_tokens).toBe(0)
+    expect(rows[0].cache_write_tokens).toBe(0)
+    expect(rows[0].reasoning_tokens).toBe(0)
+  })
+
   it("handles null model_id/provider_id gracefully", () => {
     insertMessage(setup.dbPath, REFERENCE, {
       role: "assistant", modelID: null, providerID: null,
@@ -379,6 +410,33 @@ describe("queryDailyTotals", () => {
     expect(rows[0].input_tokens).toBe(350)
     expect(rows[0].output_tokens).toBe(225)
     expect(rows[0].cost).toBeCloseTo(0.045, 6)
+  })
+
+  it("sums cache read/write and reasoning per day and zero-fills missing values", () => {
+    insertMessage(setup.dbPath, REFERENCE + 1000, {
+      role: "assistant", modelID: "gpt-4", providerID: "copilot", cost: 0.01,
+      tokens: { input: 100, output: 50, cache: { read: 30, write: 10 }, reasoning: 20 },
+    })
+    insertMessage(setup.dbPath, REFERENCE + 2000, {
+      role: "assistant", modelID: "gpt-4", providerID: "copilot", cost: 0.02,
+      tokens: { input: 200, output: 100, cache: { read: 70, write: 40 }, reasoning: 30 },
+    })
+
+    const result = queryDailyTotals(setup.dbPath, REFERENCE, REFERENCE + DAY)
+    expect(result).not.toHaveProperty("error")
+    const rows = result as {
+      input_tokens: number
+      output_tokens: number
+      cache_read_tokens: number
+      cache_write_tokens: number
+      reasoning_tokens: number
+    }[]
+    expect(rows).toHaveLength(1)
+    expect(rows[0].input_tokens).toBe(300)
+    expect(rows[0].output_tokens).toBe(150)
+    expect(rows[0].cache_read_tokens).toBe(100)
+    expect(rows[0].cache_write_tokens).toBe(50)
+    expect(rows[0].reasoning_tokens).toBe(50)
   })
 
   it("rows on DIFFERENT days produce separate buckets with day_start aligned to UTC midnight", () => {
@@ -954,6 +1012,9 @@ describe("v1 ⇄ v2 output parity", () => {
       totalCost: 0.05,
       totalInput: 100,
       totalOutput: 50,
+      totalCacheRead: 0,
+      totalCacheWrite: 0,
+      totalReasoning: 0,
     })
   })
 
@@ -1336,6 +1397,90 @@ describe("mixed-family source selection (independent generations)", () => {
 
 // ─── Unsupported / malformed schema ──────────────────────────────────────────
 
+describe("queryUsage cache accounting and display limiting", () => {
+  let setup: TestDb
+  const REFERENCE = Date.UTC(2026, 6, 6, 12, 0, 0)
+
+  beforeEach(() => {
+    setup = setupDb()
+  })
+
+  afterEach(() => {
+    setup.cleanup()
+  })
+
+  it("sums cache read/write and reasoning totals across every row", () => {
+    insertMessage(setup.dbPath, REFERENCE, {
+      role: "assistant", modelID: "gpt-4", providerID: "copilot", cost: 0.1,
+      tokens: { input: 100, output: 50, cache: { read: 30, write: 10 }, reasoning: 20 },
+    })
+    insertMessage(setup.dbPath, REFERENCE + 1000, {
+      role: "assistant", modelID: "claude", providerID: "anthropic", cost: 0.2,
+      tokens: { input: 200, output: 100, cache: { read: 70, write: 40 }, reasoning: 30 },
+    })
+
+    const usage = queryUsage(setup.dbPath, REFERENCE - 1, REFERENCE + 86_400_000)
+    if ("error" in usage) throw new Error(usage.error)
+
+    expect(usage.totalInput).toBe(300)
+    expect(usage.totalOutput).toBe(150)
+    expect(usage.totalCacheRead).toBe(100)
+    expect(usage.totalCacheWrite).toBe(50)
+    expect(usage.totalReasoning).toBe(50)
+    expect(usage.totalCost).toBeCloseTo(0.3, 6)
+
+    const gpt = usage.models.find((m) => m.modelID === "gpt-4")
+    expect(gpt).toMatchObject({
+      totalCacheRead: 30,
+      totalCacheWrite: 10,
+      totalReasoning: 20,
+    })
+  })
+
+  it("counts rows without a provider/model in the totals but not in the model list", () => {
+    insertMessage(setup.dbPath, REFERENCE, {
+      role: "assistant", modelID: null, providerID: null, cost: 0.05,
+      tokens: { input: 100, output: 50 },
+    })
+    insertMessage(setup.dbPath, REFERENCE + 1000, {
+      role: "assistant", modelID: "gpt-4", providerID: "copilot", cost: 0.01,
+      tokens: { input: 200, output: 100 },
+    })
+
+    const usage = queryUsage(setup.dbPath, REFERENCE - 1, REFERENCE + 86_400_000)
+    if ("error" in usage) throw new Error(usage.error)
+
+    expect(usage.models).toHaveLength(1)
+    expect(usage.models[0].modelID).toBe("gpt-4")
+    // Totals are summed before the provider/model filter.
+    expect(usage.totalInput).toBe(300)
+    expect(usage.totalOutput).toBe(150)
+    expect(usage.totalCost).toBeCloseTo(0.06, 6)
+  })
+
+  it("returns at most MAX_MODELS display rows while totals include every model", () => {
+    for (let i = 0; i < 12; i++) {
+      insertMessage(setup.dbPath, REFERENCE + i, {
+        role: "assistant",
+        modelID: `model-${i}`,
+        providerID: "provider",
+        cost: 0.01,
+        tokens: { input: 100 + i, output: 10 },
+      })
+    }
+
+    const usage = queryUsage(setup.dbPath, REFERENCE - 1, REFERENCE + 86_400_000)
+    if ("error" in usage) throw new Error(usage.error)
+
+    expect(usage.models).toHaveLength(10)
+    // model-11 has the largest raw total, so it must be first.
+    expect(usage.models[0].modelID).toBe("model-11")
+    // All 12 rows are counted even though only 10 are displayed.
+    expect(usage.totalInput).toBe(12 * 100 + (0 + 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 11))
+    expect(usage.totalOutput).toBe(120)
+  })
+})
+
 describe("unsupported and malformed schemas", () => {
   let setup: TestDb
 
@@ -1350,7 +1495,15 @@ describe("unsupported and malformed schemas", () => {
     setup = setupCustomDb([`CREATE TABLE unrelated (id INTEGER)`])
 
     const usage = queryUsage(setup.dbPath, START, END)
-    expect(usage).toEqual({ models: [], totalInput: 0, totalOutput: 0, totalCost: 0 })
+    expect(usage).toEqual({
+      models: [],
+      totalInput: 0,
+      totalOutput: 0,
+      totalCacheRead: 0,
+      totalCacheWrite: 0,
+      totalReasoning: 0,
+      totalCost: 0,
+    })
 
     expect(fetchRawRows(setup.dbPath, START, END)).toEqual([])
     expect(queryDailyTotals(setup.dbPath, START, END)).toEqual([])
@@ -1368,7 +1521,15 @@ describe("unsupported and malformed schemas", () => {
     ])
 
     const usage = queryUsage(setup.dbPath, START, END)
-    expect(usage).toEqual({ models: [], totalInput: 0, totalOutput: 0, totalCost: 0 })
+    expect(usage).toEqual({
+      models: [],
+      totalInput: 0,
+      totalOutput: 0,
+      totalCacheRead: 0,
+      totalCacheWrite: 0,
+      totalReasoning: 0,
+      totalCost: 0,
+    })
     expect(fetchRawRows(setup.dbPath, START, END)).toEqual([])
     expect(getEarliestUsageDate(setup.dbPath)).toBeNull()
     expect(queryTopSessions(setup.dbPath, START, END, "cost")).toEqual({ sessions: [] })
@@ -1402,7 +1563,13 @@ describe("unsupported and malformed schemas", () => {
     insertV2Message(setup.dbPath, 2000, "system", v2Data("m", "p", 1, 10, 10))
 
     expect(queryUsage(setup.dbPath, START, END)).toEqual({
-      models: [], totalInput: 0, totalOutput: 0, totalCost: 0,
+      models: [],
+      totalInput: 0,
+      totalOutput: 0,
+      totalCacheRead: 0,
+      totalCacheWrite: 0,
+      totalReasoning: 0,
+      totalCost: 0,
     })
     expect(fetchRawRows(setup.dbPath, START, END)).toEqual([])
   })
@@ -2000,7 +2167,11 @@ describe("queryTopSessions family aggregation", () => {
     expect(root.cost).toBeCloseTo(7, 6) // 1 + 2 + 4
     expect(root.tokensInput).toBe(700)
     expect(root.tokensOutput).toBe(350)
-    expect(root.tokens).toBe(1050) // input + output
+    expect(root.tokensCacheRead).toBe(70)
+    expect(root.tokensCacheWrite).toBe(35)
+    expect(root.tokensReasoning).toBe(31)
+    // Raw total: input + output + cache read + cache write (reasoning excluded).
+    expect(root.tokens).toBe(1155)
   })
 
   it("sorts by family token totals when sort is 'tokens'", () => {
@@ -2009,7 +2180,7 @@ describe("queryTopSessions family aggregation", () => {
 
     const sessions = expectSessions(queryTopSessions(setup.dbPath, FAMILY_BASE, FAMILY_BASE + FAMILY_DAY, "tokens"))
     expect(sessions[0].id).toBe("root")
-    expect(sessions[0].tokens).toBe(1050)
+    expect(sessions[0].tokens).toBe(1155)
   })
 
   it("counts direct children only in subagentCount", () => {
@@ -2031,7 +2202,7 @@ describe("queryTopSessions family aggregation", () => {
     )
     expect(sessions.map((s) => s.id)).toEqual(["root"])
     expect(sessions[0].cost).toBeCloseTo(7, 6)
-    expect(sessions[0].tokens).toBe(1050)
+    expect(sessions[0].tokens).toBe(1155)
   })
 
   it("reads a pure v2 database and sums the session_v2 family", () => {
@@ -2041,7 +2212,11 @@ describe("queryTopSessions family aggregation", () => {
     const sessions = expectSessions(queryTopSessions(setup.dbPath, FAMILY_BASE, FAMILY_BASE + FAMILY_DAY, "cost"))
     expect(sessions.map((s) => s.id)).toEqual(["root", "other"])
     expect(sessions[0].cost).toBeCloseTo(63, 6)
-    expect(sessions[0].tokens).toBe(9450) // 6300 + 3150
+    // 6300 input + 3150 output + 945 cache read/write.
+    expect(sessions[0].tokens).toBe(10_395)
+    expect(sessions[0].tokensCacheRead).toBe(630)
+    expect(sessions[0].tokensCacheWrite).toBe(315)
+    expect(sessions[0].tokensReasoning).toBe(630)
     expect(sessions[0].subagentCount).toBe(1)
   })
 

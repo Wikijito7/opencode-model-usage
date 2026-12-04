@@ -1,14 +1,19 @@
 import { Database } from "bun:sqlite"
 import type { ModelUsage, UsageRow, UsageData } from "./types"
 import { log, DEBUG } from "./helpers/debug"
+import { modelTokenTotal } from "./helpers/models"
 
 export interface RawUsageRow {
   time_created: number
   model_id: string | null
   provider_id: string | null
   cost: number
+  /** Non-cached (billed) input tokens. */
   input_tokens: number
   output_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
+  reasoning_tokens: number
 }
 
 export const MAX_MODELS = 10
@@ -24,6 +29,10 @@ export interface TopSession {
   cost: number
   tokensInput: number
   tokensOutput: number
+  tokensCacheRead: number
+  tokensCacheWrite: number
+  tokensReasoning: number
+  /** Raw total: input + output + cache read + cache write. */
   tokens: number
   subagentCount: number
   timeCreated: number
@@ -57,6 +66,8 @@ export interface FamilyModelUsage {
   tokensOutput: number
   tokensCacheRead: number
   tokensCacheWrite: number
+  /** Reasoning tokens (a subset of output for most providers). */
+  tokensReasoning: number
   /** input + output + cache read + cache write. */
   tokens: number
   messages: number
@@ -80,6 +91,7 @@ interface FamilyModelRow {
   total_output: number | null
   total_cache_read: number | null
   total_cache_write: number | null
+  total_reasoning: number | null
   messages: number | null
 }
 
@@ -295,6 +307,12 @@ function closeDb(db: Database | null, ownConnection: boolean): void {
 
 // ─── SQL builders ────────────────────────────────────────────────────────────
 
+/**
+ * All provider/model aggregates for a window. Deliberately **no LIMIT**: the
+ * totals every model's usage, and the display layer applies `MAX_MODELS` after
+ * summing. Limiting here silently under-counted totals when more than
+ * `MAX_MODELS` models were active.
+ */
 function groupedUsageSql(source: Source): string {
   if (source === "v2") {
     return `SELECT
@@ -302,28 +320,32 @@ function groupedUsageSql(source: Source): string {
        json_extract(data, '$.model.providerID')                    AS provider_id,
        SUM(CAST(json_extract(data, '$.cost') AS REAL))             AS total_cost,
        SUM(CAST(json_extract(data, '$.tokens.input')  AS INTEGER)) AS total_input,
-       SUM(CAST(json_extract(data, '$.tokens.output') AS INTEGER)) AS total_output
+       SUM(CAST(json_extract(data, '$.tokens.output') AS INTEGER)) AS total_output,
+       SUM(CAST(json_extract(data, '$.tokens.cache.read')  AS INTEGER)) AS total_cache_read,
+       SUM(CAST(json_extract(data, '$.tokens.cache.write') AS INTEGER)) AS total_cache_write,
+       SUM(CAST(json_extract(data, '$.tokens.reasoning')   AS INTEGER)) AS total_reasoning
      FROM session_message
      WHERE type = 'assistant'
        AND time_created >= ?
        AND time_created <  ?
      GROUP BY provider_id, model_id
-     ORDER BY (total_input + total_output) DESC
-     LIMIT ${MAX_MODELS}`
+     ORDER BY (total_input + total_output + total_cache_read + total_cache_write) DESC`
   }
   return `SELECT
        json_extract(data, '$.modelID')                            AS model_id,
        json_extract(data, '$.providerID')                         AS provider_id,
        SUM(CAST(json_extract(data, '$.cost') AS REAL))            AS total_cost,
        SUM(CAST(json_extract(data, '$.tokens.input')  AS INTEGER)) AS total_input,
-       SUM(CAST(json_extract(data, '$.tokens.output') AS INTEGER)) AS total_output
+       SUM(CAST(json_extract(data, '$.tokens.output') AS INTEGER)) AS total_output,
+       SUM(CAST(json_extract(data, '$.tokens.cache.read')  AS INTEGER)) AS total_cache_read,
+       SUM(CAST(json_extract(data, '$.tokens.cache.write') AS INTEGER)) AS total_cache_write,
+       SUM(CAST(json_extract(data, '$.tokens.reasoning')   AS INTEGER)) AS total_reasoning
      FROM message
      WHERE json_extract(data, '$.role') = 'assistant'
        AND time_created >= ?
        AND time_created <  ?
      GROUP BY provider_id, model_id
-     ORDER BY (total_input + total_output) DESC
-     LIMIT ${MAX_MODELS}`
+     ORDER BY (total_input + total_output + total_cache_read + total_cache_write) DESC`
 }
 
 function rawRowsSql(source: Source): string {
@@ -334,7 +356,10 @@ function rawRowsSql(source: Source): string {
        json_extract(data, '$.model.providerID')    AS provider_id,
        CAST(json_extract(data, '$.cost') AS REAL)  AS cost,
        CAST(json_extract(data, '$.tokens.input')  AS INTEGER) AS input_tokens,
-       CAST(json_extract(data, '$.tokens.output') AS INTEGER) AS output_tokens
+       CAST(json_extract(data, '$.tokens.output') AS INTEGER) AS output_tokens,
+       CAST(json_extract(data, '$.tokens.cache.read')  AS INTEGER) AS cache_read_tokens,
+       CAST(json_extract(data, '$.tokens.cache.write') AS INTEGER) AS cache_write_tokens,
+       CAST(json_extract(data, '$.tokens.reasoning')   AS INTEGER) AS reasoning_tokens
      FROM session_message
      WHERE type = 'assistant'
        AND time_created >= ?
@@ -347,7 +372,10 @@ function rawRowsSql(source: Source): string {
        json_extract(data, '$.providerID')          AS provider_id,
        CAST(json_extract(data, '$.cost') AS REAL)  AS cost,
        CAST(json_extract(data, '$.tokens.input')  AS INTEGER) AS input_tokens,
-       CAST(json_extract(data, '$.tokens.output') AS INTEGER) AS output_tokens
+       CAST(json_extract(data, '$.tokens.output') AS INTEGER) AS output_tokens,
+       CAST(json_extract(data, '$.tokens.cache.read')  AS INTEGER) AS cache_read_tokens,
+       CAST(json_extract(data, '$.tokens.cache.write') AS INTEGER) AS cache_write_tokens,
+       CAST(json_extract(data, '$.tokens.reasoning')   AS INTEGER) AS reasoning_tokens
      FROM message
      WHERE json_extract(data, '$.role') = 'assistant'
        AND time_created >= ?
@@ -361,6 +389,9 @@ function dailyTotalsSql(source: Source): string {
        (time_created / 86400000) * 86400000 AS day_start,
        SUM(CAST(json_extract(data,'$.tokens.input')  AS INTEGER)) AS input_tokens,
        SUM(CAST(json_extract(data,'$.tokens.output') AS INTEGER)) AS output_tokens,
+       SUM(CAST(json_extract(data,'$.tokens.cache.read')  AS INTEGER)) AS cache_read_tokens,
+       SUM(CAST(json_extract(data,'$.tokens.cache.write') AS INTEGER)) AS cache_write_tokens,
+       SUM(CAST(json_extract(data,'$.tokens.reasoning')   AS INTEGER)) AS reasoning_tokens,
        SUM(CAST(json_extract(data,'$.cost') AS REAL)) AS cost
      FROM session_message
      WHERE type = 'assistant'
@@ -372,6 +403,9 @@ function dailyTotalsSql(source: Source): string {
        (time_created / 86400000) * 86400000 AS day_start,
        SUM(CAST(json_extract(data,'$.tokens.input')  AS INTEGER)) AS input_tokens,
        SUM(CAST(json_extract(data,'$.tokens.output') AS INTEGER)) AS output_tokens,
+       SUM(CAST(json_extract(data,'$.tokens.cache.read')  AS INTEGER)) AS cache_read_tokens,
+       SUM(CAST(json_extract(data,'$.tokens.cache.write') AS INTEGER)) AS cache_write_tokens,
+       SUM(CAST(json_extract(data,'$.tokens.reasoning')   AS INTEGER)) AS reasoning_tokens,
        SUM(CAST(json_extract(data,'$.cost') AS REAL)) AS cost
      FROM message
      WHERE json_extract(data,'$.role') = 'assistant'
@@ -397,8 +431,12 @@ function earliestUsageSql(source: Source): string {
  * `time_created` in the caller's window, with `subagentCount` keeping its prior
  * meaning (direct children).
  */
-function topSessionsSql(source: Source, orderBy: string): string {
+function topSessionsSql(db: Database, source: Source, orderBy: string): string {
   const table = source === "v2" ? "session_v2" : "session"
+  const columns = tableColumns(db, table)
+  const reasoning = columns.has("tokens_reasoning") ? "s.tokens_reasoning" : "0"
+  const cacheRead = columns.has("tokens_cache_read") ? "s.tokens_cache_read" : "0"
+  const cacheWrite = columns.has("tokens_cache_write") ? "s.tokens_cache_write" : "0"
   return `WITH RECURSIVE fam(root_id, id) AS (
        SELECT s.id, s.id FROM ${table} s WHERE s.parent_id IS NULL
        UNION ALL
@@ -411,7 +449,10 @@ function topSessionsSql(source: Source, orderBy: string): string {
          fam.root_id,
          SUM(s.cost)          AS cost,
          SUM(s.tokens_input)  AS tokens_input,
-         SUM(s.tokens_output) AS tokens_output
+         SUM(s.tokens_output) AS tokens_output,
+         SUM(${cacheRead})    AS tokens_cache_read,
+         SUM(${cacheWrite})   AS tokens_cache_write,
+         SUM(${reasoning})    AS tokens_reasoning
        FROM fam
        JOIN ${table} s ON s.id = fam.id
        GROUP BY fam.root_id
@@ -422,7 +463,11 @@ function topSessionsSql(source: Source, orderBy: string): string {
        family.cost AS cost,
        family.tokens_input  AS tokensInput,
        family.tokens_output AS tokensOutput,
-       (family.tokens_input + family.tokens_output) AS tokens,
+       family.tokens_cache_read  AS tokensCacheRead,
+       family.tokens_cache_write AS tokensCacheWrite,
+       family.tokens_reasoning   AS tokensReasoning,
+       (family.tokens_input + family.tokens_output
+         + family.tokens_cache_read + family.tokens_cache_write) AS tokens,
        (SELECT COUNT(*) FROM ${table} c WHERE c.parent_id = s.id) AS subagentCount,
        s.time_created AS timeCreated
      FROM ${table} s
@@ -472,12 +517,14 @@ export function queryTopSessions(
     db = conn.db
     ownConnection = conn.ownConnection
 
-    const orderBy = sort === "cost" ? "family.cost" : "(family.tokens_input + family.tokens_output)"
+    const orderBy = sort === "cost"
+      ? "family.cost"
+      : "(family.tokens_input + family.tokens_output + family.tokens_cache_read + family.tokens_cache_write)"
     const schema = detectUsageSchema(db)
     const rows = firstNonEmpty<TopSession>(
       db,
       sessionSources(db, schema),
-      (source) => topSessionsSql(source, orderBy),
+      (source) => topSessionsSql(db, source, orderBy),
       [startMs, endMs],
     )
 
@@ -487,6 +534,9 @@ export function queryTopSessions(
       cost: r.cost ?? 0,
       tokensInput: r.tokensInput ?? 0,
       tokensOutput: r.tokensOutput ?? 0,
+      tokensCacheRead: r.tokensCacheRead ?? 0,
+      tokensCacheWrite: r.tokensCacheWrite ?? 0,
+      tokensReasoning: r.tokensReasoning ?? 0,
       tokens: r.tokens ?? 0,
       subagentCount: r.subagentCount ?? 0,
       timeCreated: r.timeCreated,
@@ -578,6 +628,7 @@ function familyModelBreakdownSql(source: Source, filter: TimeFilter): string {
          SUM(CAST(json_extract(m.data, '$.tokens.output') AS INTEGER))    AS total_output,
          SUM(CAST(json_extract(m.data, '$.tokens.cache.read') AS INTEGER))  AS total_cache_read,
          SUM(CAST(json_extract(m.data, '$.tokens.cache.write') AS INTEGER)) AS total_cache_write,
+         SUM(CAST(json_extract(m.data, '$.tokens.reasoning') AS INTEGER))   AS total_reasoning,
          COUNT(*)                                                         AS messages
        FROM session_message m
        WHERE m.type = 'assistant'
@@ -599,6 +650,7 @@ function familyModelBreakdownSql(source: Source, filter: TimeFilter): string {
        SUM(CAST(json_extract(m.data, '$.tokens.output') AS INTEGER))    AS total_output,
        SUM(CAST(json_extract(m.data, '$.tokens.cache.read') AS INTEGER))  AS total_cache_read,
        SUM(CAST(json_extract(m.data, '$.tokens.cache.write') AS INTEGER)) AS total_cache_write,
+       SUM(CAST(json_extract(m.data, '$.tokens.reasoning') AS INTEGER))   AS total_reasoning,
        COUNT(*)                                                         AS messages
      FROM message m
      WHERE json_extract(m.data, '$.role') = 'assistant'
@@ -734,6 +786,7 @@ export function queryFamilyModelBreakdown(
         tokensOutput,
         tokensCacheRead,
         tokensCacheWrite,
+        tokensReasoning: row.total_reasoning ?? 0,
         tokens: tokensInput + tokensOutput + tokensCacheRead + tokensCacheWrite,
         messages: row.messages ?? 0,
       }
@@ -787,27 +840,55 @@ export function queryUsage(dbOrPath: Database | string, startMs: number, endMs: 
 
     let totalInput = 0
     let totalOutput = 0
+    let totalCacheRead = 0
+    let totalCacheWrite = 0
+    let totalReasoning = 0
     let totalCost = 0
 
-    const models: ModelUsage[] = (rows ?? [])
-      .filter((r: UsageRow) => r.provider_id && r.model_id)
-      .map((r: UsageRow) => {
-        const inp = Math.max(0, r.total_input ?? 0)
-        const out = Math.max(0, r.total_output ?? 0)
-        const cost = Math.max(0, r.total_cost ?? 0)
-        totalInput += inp
-        totalOutput += out
-        totalCost += cost
-        return {
-          providerID: r.provider_id,
-          modelID: r.model_id,
-          totalCost: cost,
-          totalInput: inp,
-          totalOutput: out,
-        }
-      })
+    // Totals are summed over EVERY row, including rows whose provider/model is
+    // missing. The LIMIT belongs to the display list, never to the totals.
+    const allModels: ModelUsage[] = []
+    for (const r of rows ?? []) {
+      const inp = Math.max(0, r.total_input ?? 0)
+      const out = Math.max(0, r.total_output ?? 0)
+      const cacheRead = Math.max(0, r.total_cache_read ?? 0)
+      const cacheWrite = Math.max(0, r.total_cache_write ?? 0)
+      const reasoning = Math.max(0, r.total_reasoning ?? 0)
+      const cost = Math.max(0, r.total_cost ?? 0)
 
-    return { models, totalInput, totalOutput, totalCost }
+      totalInput += inp
+      totalOutput += out
+      totalCacheRead += cacheRead
+      totalCacheWrite += cacheWrite
+      totalReasoning += reasoning
+      totalCost += cost
+
+      if (!r.provider_id || !r.model_id) continue
+      allModels.push({
+        providerID: r.provider_id,
+        modelID: r.model_id,
+        totalCost: cost,
+        totalInput: inp,
+        totalOutput: out,
+        totalCacheRead: cacheRead,
+        totalCacheWrite: cacheWrite,
+        totalReasoning: reasoning,
+      })
+    }
+
+    const models = allModels
+      .sort((a, b) => modelTokenTotal(b) - modelTokenTotal(a))
+      .slice(0, MAX_MODELS)
+
+    return {
+      models,
+      totalInput,
+      totalOutput,
+      totalCacheRead,
+      totalCacheWrite,
+      totalReasoning,
+      totalCost,
+    }
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) }
   } finally {
@@ -838,6 +919,9 @@ export function fetchRawRows(dbOrPath: Database | string, startMs: number, endMs
       cost: r.cost ?? 0,
       input_tokens: r.input_tokens ?? 0,
       output_tokens: r.output_tokens ?? 0,
+      cache_read_tokens: r.cache_read_tokens ?? 0,
+      cache_write_tokens: r.cache_write_tokens ?? 0,
+      reasoning_tokens: r.reasoning_tokens ?? 0,
     }))
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) }
@@ -850,6 +934,9 @@ export interface DailyTotal {
   day_start: number
   input_tokens: number
   output_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
+  reasoning_tokens: number
   cost: number
 }
 
@@ -894,6 +981,9 @@ export function queryDailyTotals(
       day_start: r.day_start,
       input_tokens: r.input_tokens ?? 0,
       output_tokens: r.output_tokens ?? 0,
+      cache_read_tokens: r.cache_read_tokens ?? 0,
+      cache_write_tokens: r.cache_write_tokens ?? 0,
+      reasoning_tokens: r.reasoning_tokens ?? 0,
       cost: r.cost ?? 0,
     }))
   } catch (err) {

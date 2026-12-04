@@ -15,6 +15,8 @@ export interface ModelUsageRecord {
   outputTokens: number
   cacheRead: number
   cacheWrite: number
+  /** Provider-reported reasoning tokens (a subset of output on most providers). */
+  reasoningTokens?: number
   cost: number
   visibleOutputTokens: number
   lastCallRawPromptTokens?: number
@@ -29,6 +31,8 @@ export interface ModelStat {
   outputTokens: number
   cacheRead: number
   cacheWrite: number
+  /** Provider-reported reasoning tokens (a subset of output on most providers). */
+  reasoningTokens?: number
   cost: number
   visibleOutputTokens: number
   lastCallRawPromptTokens?: number
@@ -57,6 +61,7 @@ export function aggregateModelStats(records: readonly ModelUsageRecord[]): Model
       existing.outputTokens += r.outputTokens
       existing.cacheRead += r.cacheRead
       existing.cacheWrite += r.cacheWrite
+      existing.reasoningTokens = (existing.reasoningTokens ?? 0) + (r.reasoningTokens ?? 0)
       existing.cost += r.cost
       existing.visibleOutputTokens += r.visibleOutputTokens
       existing.peakInputTokens = Math.max(existing.peakInputTokens, r.peakInputTokens)
@@ -78,6 +83,7 @@ export function aggregateModelStats(records: readonly ModelUsageRecord[]): Model
         outputTokens: r.outputTokens,
         cacheRead: r.cacheRead,
         cacheWrite: r.cacheWrite,
+        reasoningTokens: r.reasoningTokens ?? 0,
         cost: r.cost,
         visibleOutputTokens: r.visibleOutputTokens,
         lastCallRawPromptTokens: r.lastCallRawPromptTokens,
@@ -97,18 +103,28 @@ export function aggregateModelStats(records: readonly ModelUsageRecord[]): Model
 export type ModelSortKey = "tokens" | "cost" | "price"
 
 /**
+ * Raw token total for a model: billed input + output + cache read + cache
+ * write. Reasoning is deliberately excluded because it overlaps output for
+ * most providers.
+ */
+export function modelTokenTotal(m: Pick<ModelUsage, "totalInput" | "totalOutput" | "totalCacheRead" | "totalCacheWrite">): number {
+  return (m.totalInput ?? 0) + (m.totalOutput ?? 0) + (m.totalCacheRead ?? 0) + (m.totalCacheWrite ?? 0)
+}
+
+/**
  * Cost per million tokens for a model (lower = cheaper).
- * null when the model has zero tokens.
+ * Uses the raw token total (cache included) so cache-priced models are not
+ * inflated. null when the model has zero tokens.
  */
 export function costPerMillion(m: ModelUsage): number | null {
-  const total = m.totalInput + m.totalOutput
+  const total = modelTokenTotal(m)
   if (total === 0) return null
   return (m.totalCost / total) * 1_000_000
 }
 
 /**
  * Returns a NEW (non-mutating) array of models sorted.
- * - "tokens": by (totalInput + totalOutput) descending.
+ * - "tokens": by raw token total (input + output + cache read/write) descending.
  * - "cost":   by totalCost descending.
  * - "price":  by costPerMillion ascending (cheapest first); nulls (zero-token
  *   models) sort last.
@@ -128,7 +144,7 @@ export function sortModels(models: readonly ModelUsage[], key: ModelSortKey): Mo
         break
       case "tokens":
       default:
-        diff = (b.totalInput + b.totalOutput) - (a.totalInput + a.totalOutput)
+        diff = modelTokenTotal(b) - modelTokenTotal(a)
         break
     }
     if (diff !== 0) return diff

@@ -12,7 +12,7 @@ import { EXPORT_FORMATS } from "../../wlib/src/core/export"
 import type { ExportFormat } from "../../wlib/src/core/export"
 import type { UsageData, ModelUsage } from "../../types"
 import type { ModelSortKey } from "../models"
-import { costPerMillion } from "../models"
+import { costPerMillion, modelTokenTotal } from "../models"
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -37,8 +37,13 @@ export interface ExportPeriod {
 export interface ExportRow {
   provider: string
   model: string
+  /** Non-cached (billed) input tokens. */
   input: number
   output: number
+  cacheRead: number
+  cacheWrite: number
+  reasoning: number
+  /** Raw total: input + output + cache read + cache write. */
   totalTokens: number
   sharePct: number
   cost: number
@@ -76,6 +81,9 @@ export interface ExportData {
   sortMode: SortMode
   totalInput: number
   totalOutput: number
+  totalCacheRead: number
+  totalCacheWrite: number
+  totalReasoning: number
   totalTokens: number
   totalCost: number
   projection: ExportProjection | null
@@ -168,20 +176,22 @@ export function buildMarkdown(data: ExportData): string {
   const lines: string[] = [
     `## Usage · ${data.period.start} → ${data.period.end} (${data.period.granularity}) · sorted by ${data.sortMode}${statsSuffix}`,
     "",
-    "| Provider | Model | Input | Output | Total tokens | Share % | Cost | Cost/1M |",
-    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Provider | Model | Billed input | Cached read | Cache write | Reasoning | Output | Total tokens | Share % | Cost | Cost/1M |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
   ]
   for (const row of data.rows) {
     lines.push(
       `| ${escapeMarkdownCell(row.provider)} | ${escapeMarkdownCell(row.model)} | ` +
-        `${formatThousands(row.input)} | ${formatThousands(row.output)} | ` +
-        `${formatThousands(row.totalTokens)} | ${round2(row.sharePct)}% | ` +
+        `${formatThousands(row.input)} | ${formatThousands(row.cacheRead)} | ` +
+        `${formatThousands(row.cacheWrite)} | ${formatThousands(row.reasoning)} | ` +
+        `${formatThousands(row.output)} | ${formatThousands(row.totalTokens)} | ${round2(row.sharePct)}% | ` +
         `$${round2(row.cost).toFixed(2)} | ${formatCostPerMillion(row.costPerMillion)} |`
     )
   }
   lines.push(
-    `|  | **Total** | ${formatThousands(data.totalInput)} | ${formatThousands(data.totalOutput)} | ` +
-      `${formatThousands(data.totalTokens)} | 100% | $${round2(data.totalCost).toFixed(2)} |  |`
+    `|  | **Total** | ${formatThousands(data.totalInput)} | ${formatThousands(data.totalCacheRead)} | ` +
+      `${formatThousands(data.totalCacheWrite)} | ${formatThousands(data.totalReasoning)} | ` +
+      `${formatThousands(data.totalOutput)} | ${formatThousands(data.totalTokens)} | 100% | $${round2(data.totalCost).toFixed(2)} |  |`
   )
   if (data.projection) {
     lines.push("")
@@ -217,7 +227,7 @@ export function buildMarkdown(data: ExportData): string {
  */
 export function buildCsv(data: ExportData): string {
   const lines: string[] = [
-    "period_start,period_end,provider,model,input,output,total_tokens,share_pct,sort_mode,cost,cost_per_1m,projected_cost,sessions,messages,peak_weekday",
+    "period_start,period_end,provider,model,billed_input,cached_read,cache_write,reasoning,output,total_tokens,share_pct,sort_mode,cost,cost_per_1m,projected_cost,sessions,messages,peak_weekday",
   ]
   for (const row of data.rows) {
     const costPerMillion =
@@ -233,6 +243,9 @@ export function buildCsv(data: ExportData): string {
         csvField(row.provider),
         csvField(row.model),
         String(row.input),
+        String(row.cacheRead),
+        String(row.cacheWrite),
+        String(row.reasoning),
         String(row.output),
         String(row.totalTokens),
         String(round2(row.sharePct)),
@@ -259,6 +272,9 @@ export function buildCsv(data: ExportData): string {
       "",
       "TOTAL",
       String(data.totalInput),
+      String(data.totalCacheRead),
+      String(data.totalCacheWrite),
+      String(data.totalReasoning),
       String(data.totalOutput),
       String(data.totalTokens),
       "100",
@@ -288,7 +304,10 @@ export function buildJson(data: ExportData): string {
       },
       sortMode: data.sortMode,
       totals: {
-        input: data.totalInput,
+        billedInput: data.totalInput,
+        cachedRead: data.totalCacheRead,
+        cacheWrite: data.totalCacheWrite,
+        reasoning: data.totalReasoning,
         output: data.totalOutput,
         tokens: data.totalTokens,
         cost: round2(data.totalCost),
@@ -316,7 +335,10 @@ export function buildJson(data: ExportData): string {
       models: data.rows.map((row) => ({
         provider: row.provider,
         model: row.model,
-        input: row.input,
+        billedInput: row.input,
+        cachedRead: row.cacheRead,
+        cacheWrite: row.cacheWrite,
+        reasoning: row.reasoning,
         output: row.output,
         totalTokens: row.totalTokens,
         sharePct: round2(row.sharePct),
@@ -339,8 +361,11 @@ export function buildText(data: ExportData): string {
   const lines: string[] = [
     `Usage · ${data.period.start} → ${data.period.end} (${data.period.granularity}) · sorted by ${data.sortMode}${statsSuffix}`,
     `Total: ${formatThousands(data.totalTokens)} tokens · $${round2(data.totalCost).toFixed(2)}`,
-    `↑ Input  ${formatThousands(data.totalInput)}`,
-    `↓ Output ${formatThousands(data.totalOutput)}`,
+    `↑ Billed input ${formatThousands(data.totalInput)}`,
+    `◎ Cached read  ${formatThousands(data.totalCacheRead)}`,
+    `✎ Cache write  ${formatThousands(data.totalCacheWrite)}`,
+    `✦ Reasoning    ${formatThousands(data.totalReasoning)}`,
+    `↓ Output       ${formatThousands(data.totalOutput)}`,
   ]
   for (const row of data.rows) {
     const suffix =
@@ -420,8 +445,12 @@ export function buildExportData(options: BuildExportDataOptions): ExportData {
   const { usage, sortedModels, period, sortKey, projection, periodStats, trends } = options
   const moneySort = sortKey === "cost" || sortKey === "price"
 
-  // grandTotal == the dialog's totalTokens (input + output across all usage)
-  const grandTotal = usage.totalInput + usage.totalOutput
+  // grandTotal == the dialog's raw token total (input + output + cache).
+  const grandTotal =
+    (usage.totalInput ?? 0) +
+    (usage.totalOutput ?? 0) +
+    (usage.totalCacheRead ?? 0) +
+    (usage.totalCacheWrite ?? 0)
 
   // shareTotal comes from the UsageData totals (the DB ground truth), NOT the
   // sum of the model rows. If rows are truncated/partial, per-row percentages
@@ -429,13 +458,16 @@ export function buildExportData(options: BuildExportDataOptions): ExportData {
   const shareTotal = moneySort ? usage.totalCost : grandTotal
 
   const rows: ExportRow[] = sortedModels.map((m) => {
-    const totalTokens = m.totalInput + m.totalOutput
+    const totalTokens = modelTokenTotal(m)
     const shareValue = moneySort ? m.totalCost : totalTokens
     return {
       provider: m.providerID,
       model: m.modelID,
-      input: m.totalInput,
-      output: m.totalOutput,
+      input: m.totalInput ?? 0,
+      output: m.totalOutput ?? 0,
+      cacheRead: m.totalCacheRead ?? 0,
+      cacheWrite: m.totalCacheWrite ?? 0,
+      reasoning: m.totalReasoning ?? 0,
       totalTokens,
       sharePct: shareTotal > 0 ? (shareValue / shareTotal) * 100 : 0,
       cost: m.totalCost,
@@ -446,8 +478,11 @@ export function buildExportData(options: BuildExportDataOptions): ExportData {
   return {
     period,
     rows,
-    totalInput: usage.totalInput,
-    totalOutput: usage.totalOutput,
+    totalInput: usage.totalInput ?? 0,
+    totalOutput: usage.totalOutput ?? 0,
+    totalCacheRead: usage.totalCacheRead ?? 0,
+    totalCacheWrite: usage.totalCacheWrite ?? 0,
+    totalReasoning: usage.totalReasoning ?? 0,
     totalTokens: grandTotal,
     totalCost: usage.totalCost,
     sortMode: sortKey,

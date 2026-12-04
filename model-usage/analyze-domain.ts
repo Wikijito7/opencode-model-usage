@@ -353,6 +353,7 @@ export function analyzeSessionMessages(
             outputTokens: asstInfo.tokens?.output ?? 0,
             cacheRead: asstInfo.tokens?.cache?.read ?? 0,
             cacheWrite: asstInfo.tokens?.cache?.write ?? 0,
+            reasoningTokens: asstInfo.tokens?.reasoning ?? 0,
             cost: asstInfo.cost ?? 0,
             visibleOutputTokens: visibleOutputTokens,
             // We track the raw prompt size per call. When aggregated, we only keep the
