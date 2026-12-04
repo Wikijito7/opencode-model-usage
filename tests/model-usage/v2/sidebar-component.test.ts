@@ -281,9 +281,9 @@ describe("familyTotals prop", () => {
     const text = collectText(render(harness, injected))
 
     expect(getComputeCalls()).toBe(0)
-    expect(text.some((line) => line.includes("↑ Billed input 111 tokens"))).toBe(true)
+    expect(text.some((line) => line.includes("↑ 111 tokens"))).toBe(true)
     expect(text.some((line) => line.includes("222 tokens"))).toBe(true)
-    expect(text.some((line) => line.includes("◎ Cached read 444 tokens"))).toBe(true)
+    expect(text.some((line) => line.includes("◎ 444 tokens"))).toBe(true)
     expect(text.some((line) => line.includes("5 cache write"))).toBe(true)
     expect(text.some((line) => line.includes("6 reasoning"))).toBe(true)
     // cacheHitRate = 444 / (444 + 111) = 80%.
@@ -292,6 +292,42 @@ describe("familyTotals prop", () => {
     expect(text.some((line) => line.includes("$2.50"))).toBe(true)
     expect(text.some((line) => line.includes("$4.00"))).toBe(true)
     expect(text.some((line) => line.includes("999,999"))).toBe(false)
+  })
+
+  it("renders the cost lines in the short-label order ↑, ↓, ✦, ✎, ◎, % hit", () => {
+    const harness = makeHarness({ config: "anthropic/claude" })
+    const injected = {
+      ...ZERO_TOTALS,
+      nonCachedInput: 111,
+      outputTokens: 222,
+      reasoningTokens: 6,
+      cacheWrite: 5,
+      cacheRead: 444,
+      inputCost: 1.5,
+      outputCost: 2.5,
+    }
+    const text = collectText(render(harness, injected))
+
+    const billed = text.findIndex((line) => line.startsWith("↑ "))
+    const output = text.findIndex((line) => line.startsWith("↓ "))
+    const reasoning = text.findIndex((line) => line.startsWith("✦ "))
+    const cacheWrite = text.findIndex((line) => line.startsWith("✎ "))
+    const cacheRead = text.findIndex((line) => line.startsWith("◎ "))
+    const hitRate = text.findIndex((line) => line.endsWith("% cache hit"))
+    const total = text.findIndex((line) => line.startsWith("Total"))
+
+    // Every line must be present…
+    expect([billed, output, reasoning, cacheWrite, cacheRead, hitRate, total]).not.toContain(-1)
+    // …in the documented order, with the hit rate last and above Total.
+    expect(billed).toBeLessThan(output)
+    expect(output).toBeLessThan(reasoning)
+    expect(reasoning).toBeLessThan(cacheWrite)
+    expect(cacheWrite).toBeLessThan(cacheRead)
+    expect(cacheRead).toBeLessThan(hitRate)
+    expect(hitRate).toBeLessThan(total)
+    // Short labels: no verbose prefixes survive.
+    expect(text.some((line) => line.includes("Billed input"))).toBe(false)
+    expect(text.some((line) => line.includes("Cached read"))).toBe(false)
   })
 
   it("shows billed input, not the inflated billed+cached aggregate", () => {
@@ -309,13 +345,13 @@ describe("familyTotals prop", () => {
     }
     const text = collectText(render(harness, injected))
 
-    const billed = text.find((line) => line.includes("Billed input"))
+    const billed = text.find((line) => line.includes("↑ "))
     expect(billed).toBeDefined()
     expect(billed).toContain("2,000,000 tokens")
     expect(billed).not.toContain("191,000,000")
     expect(billed).not.toContain("189,000,000")
 
-    const cached = text.find((line) => line.includes("Cached read"))
+    const cached = text.find((line) => line.includes("◎ "))
     expect(cached).toBeDefined()
     expect(cached).toContain("189,000,000 tokens")
 
@@ -331,8 +367,8 @@ describe("familyTotals prop", () => {
     const injected = { ...ZERO_TOTALS, nonCachedInput: 10, outputTokens: 5 }
     const text = collectText(render(harness, injected))
 
-    expect(text.some((line) => line.includes("Billed input 10 tokens"))).toBe(true)
-    expect(text.some((line) => line.includes("Cached read"))).toBe(false)
+    expect(text.some((line) => line.includes("↑ 10 tokens"))).toBe(true)
+    expect(text.some((line) => line.includes("◎ "))).toBe(false)
     expect(text.some((line) => line.includes("0% cache hit"))).toBe(true)
   })
 

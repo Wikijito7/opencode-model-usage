@@ -406,19 +406,19 @@ function UsageSidebar(props: UsageSidebarProps) {
             shard stays input-side (billed + cache pricing); tokens are
             billed-only.
           */}
-          <text fg={fg}>{("↑ Billed input " + (totals().nonCachedInput ?? 0).toLocaleString() + " tokens").padEnd(32) + " $" + totals().inputCost.toFixed(2)}</text>
-          <text fg={fg}>{("↓ Output " + totals().outputTokens.toLocaleString() + " tokens").padEnd(32) + " $" + totals().outputCost.toFixed(2)}</text>
-          {(totals().cacheRead ?? 0) > 0 ? (
-            <text fg={muted}>{"◎ Cached read " + (totals().cacheRead ?? 0).toLocaleString() + " tokens"}</text>
-          ) : null}
-          {cacheHitRate() !== null ? (
-            <text fg={fg}>{cacheHitRate() + "% cache hit"}</text>
+          <text fg={fg}>{("↑ " + (totals().nonCachedInput ?? 0).toLocaleString() + " tokens").padEnd(32) + " $" + totals().inputCost.toFixed(2)}</text>
+          <text fg={fg}>{("↓ " + totals().outputTokens.toLocaleString() + " tokens").padEnd(32) + " $" + totals().outputCost.toFixed(2)}</text>
+          {(totals().reasoningTokens ?? 0) > 0 ? (
+            <text fg={muted}>{"✦ " + (totals().reasoningTokens ?? 0).toLocaleString() + " reasoning"}</text>
           ) : null}
           {(totals().cacheWrite ?? 0) > 0 ? (
             <text fg={muted}>{"✎ " + (totals().cacheWrite ?? 0).toLocaleString() + " cache write"}</text>
           ) : null}
-          {(totals().reasoningTokens ?? 0) > 0 ? (
-            <text fg={muted}>{"✦ " + (totals().reasoningTokens ?? 0).toLocaleString() + " reasoning"}</text>
+          {(totals().cacheRead ?? 0) > 0 ? (
+            <text fg={muted}>{"◎ " + (totals().cacheRead ?? 0).toLocaleString() + " tokens"}</text>
+          ) : null}
+          {cacheHitRate() !== null ? (
+            <text fg={fg}>{cacheHitRate() + "% cache hit"}</text>
           ) : null}
           <text fg={fg}>
             {"Total".padEnd(32) + " $" + ((totals().inputCost ?? 0) + (totals().outputCost ?? 0)).toFixed(2)}
