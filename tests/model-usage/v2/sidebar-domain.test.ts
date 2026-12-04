@@ -465,6 +465,38 @@ describe("sidebarTotalsFromFamily", () => {
     expect(result.peakInputTokens).toBe(770)
   })
 
+  it("keeps billed input separate from the cached-read aggregate", () => {
+    // Real-world family: ~2M billed input against ~189M cached context reads.
+    // Folding cache read into the billed field produced the 191M ↑ line.
+    const result = sidebarTotalsFromFamily(
+      totals({
+        cost: 18,
+        tokensInput: 2_000_000,
+        tokensOutput: 345_678,
+        tokensCacheRead: 189_000_000,
+        tokensCacheWrite: 0,
+        tokensReasoning: 0,
+      }),
+      [row({
+        cost: 18,
+        tokensInput: 2_000_000,
+        tokensOutput: 345_678,
+        tokensCacheRead: 189_000_000,
+        tokensCacheWrite: 0,
+        tokensReasoning: 0,
+      })],
+      buildPricingLookup([]),
+    )
+
+    expect(result.nonCachedInput).toBe(2_000_000)
+    expect(result.cacheRead).toBe(189_000_000)
+    // The aggregate is still available for non-rendered consumers, but it must
+    // never be confused with billed input.
+    expect(result.peakInputTokens).toBe(191_000_000)
+    expect(result.nonCachedInput).not.toBe(result.peakInputTokens)
+    expect(result.inputCost + result.outputCost).toBeCloseTo(18, 10)
+  })
+
   it("splits cost into input/output shards using the pricing catalog", () => {
     const lookup = buildPricingLookup([
       { providerID: "anthropic", modelID: "claude", input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
@@ -767,6 +799,17 @@ describe("computeV2SidebarTotals", () => {
     expect(totals.outputTokens).toBe(135)
     expect(totals.cacheRead).toBe(1200)
     expect(totals.nonCachedInput).toBe(300)
+  })
+
+  it("does not fold cache reads into billed input", () => {
+    const totals = computeV2SidebarTotals(
+      [v2Assistant({ input: 2_000_000, output: 345_678, cache: { read: 189_000_000 } }, 18, { id: "m" })],
+      [],
+    )
+    expect(totals.nonCachedInput).toBe(2_000_000)
+    expect(totals.cacheRead).toBe(189_000_000)
+    expect(totals.peakInputTokens).toBe(191_000_000)
+    expect(totals.inputCost + totals.outputCost).toBeCloseTo(18, 10)
   })
 
   it("defaults missing token sub-fields to zero", () => {

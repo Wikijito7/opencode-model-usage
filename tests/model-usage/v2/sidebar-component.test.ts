@@ -267,8 +267,12 @@ describe("familyTotals prop", () => {
     })
     const injected = {
       ...ZERO_TOTALS,
-      peakInputTokens: 111,
+      // The raw context aggregate is intentionally NOT rendered: only the
+      // billed (non-cached) input belongs on the ↑ line.
+      peakInputTokens: 999_999,
+      nonCachedInput: 111,
       outputTokens: 222,
+      cacheRead: 444,
       cacheWrite: 5,
       reasoningTokens: 6,
       inputCost: 1.5,
@@ -277,12 +281,59 @@ describe("familyTotals prop", () => {
     const text = collectText(render(harness, injected))
 
     expect(getComputeCalls()).toBe(0)
-    expect(text.some((line) => line.includes("111 tokens"))).toBe(true)
+    expect(text.some((line) => line.includes("↑ Billed input 111 tokens"))).toBe(true)
     expect(text.some((line) => line.includes("222 tokens"))).toBe(true)
+    expect(text.some((line) => line.includes("◎ Cached read 444 tokens"))).toBe(true)
     expect(text.some((line) => line.includes("5 cache write"))).toBe(true)
     expect(text.some((line) => line.includes("6 reasoning"))).toBe(true)
+    // cacheHitRate = 444 / (444 + 111) = 80%.
+    expect(text.some((line) => line.includes("80% cache hit"))).toBe(true)
     expect(text.some((line) => line.includes("$1.50"))).toBe(true)
+    expect(text.some((line) => line.includes("$2.50"))).toBe(true)
     expect(text.some((line) => line.includes("$4.00"))).toBe(true)
+    expect(text.some((line) => line.includes("999,999"))).toBe(false)
+  })
+
+  it("shows billed input, not the inflated billed+cached aggregate", () => {
+    const harness = makeHarness({ config: "anthropic/claude" })
+    const injected = {
+      ...ZERO_TOTALS,
+      // The historical bug: ↑ rendered peakInputTokens (input + cache read),
+      // turning ~2M billed tokens into a 191M line.
+      peakInputTokens: 191_000_000,
+      nonCachedInput: 2_000_000,
+      cacheRead: 189_000_000,
+      outputTokens: 345_678,
+      inputCost: 12.34,
+      outputCost: 5.66,
+    }
+    const text = collectText(render(harness, injected))
+
+    const billed = text.find((line) => line.includes("Billed input"))
+    expect(billed).toBeDefined()
+    expect(billed).toContain("2,000,000 tokens")
+    expect(billed).not.toContain("191,000,000")
+    expect(billed).not.toContain("189,000,000")
+
+    const cached = text.find((line) => line.includes("Cached read"))
+    expect(cached).toBeDefined()
+    expect(cached).toContain("189,000,000 tokens")
+
+    // cacheRead / (cacheRead + nonCachedInput) = 189M / 191M → 99%.
+    expect(text.some((line) => line.includes("99% cache hit"))).toBe(true)
+    expect(text.some((line) => line.includes("$12.34"))).toBe(true)
+    expect(text.some((line) => line.includes("$5.66"))).toBe(true)
+    expect(text.some((line) => line.includes("$18.00"))).toBe(true)
+  })
+
+  it("omits the cached-read line but reports a zero cache hit for billed-only usage", () => {
+    const harness = makeHarness({ config: "anthropic/claude" })
+    const injected = { ...ZERO_TOTALS, nonCachedInput: 10, outputTokens: 5 }
+    const text = collectText(render(harness, injected))
+
+    expect(text.some((line) => line.includes("Billed input 10 tokens"))).toBe(true)
+    expect(text.some((line) => line.includes("Cached read"))).toBe(false)
+    expect(text.some((line) => line.includes("0% cache hit"))).toBe(true)
   })
 
   it("accepts a Solid accessor for injected totals", () => {

@@ -99,6 +99,20 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
           const [periodStats, setPeriodStats] = createSignal<PeriodStats | null>(null)
           const [showTrends, setShowTrends] = createSignal(false)
           const [trendsMode, setTrendsMode] = createSignal<TrendsMode>(resolveTrendsMode(process.env.OPENCODE_MODEL_USAGE_TRENDS_MODE))
+          // Follow mode keeps ending at the live clock, so the trends memo reads
+          // this ticking signal instead of calling Date.now() once. Lock mode
+          // pins the anchor to the instant lock was engaged (or the selected
+          // past period's end) and ignores the tick, so the window stays frozen.
+          const [trendsClock, setTrendsClock] = createSignal(Date.now())
+          const [trendsLockAnchor, setTrendsLockAnchor] = createSignal(Date.now())
+          const TRENDS_TICK_MS = 30_000
+          const scheduleTrendsTick = () => {
+            setTimeout(() => {
+              if (cleanedUp) return
+              setTrendsClock(Date.now())
+              scheduleTrendsTick()
+            }, TRENDS_TICK_MS)
+          }
           const [showHelp, setShowHelp] = createSignal(false)
           const [sessionView, setSessionView] = createSignal(false)
           const [topSessions, setTopSessions] = createSignal<TopSession[]>([])
@@ -150,10 +164,12 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
 
           // Trends follow the live clock by default; in "lock" mode the window
           // is anchored to the currently selected period so older periods
-          // rewind it.
+          // rewind it. Follow reads the ticking clock signal (live); lock reads
+          // the anchor captured when the mode was engaged (frozen across ticks).
           const computeTrends = () => {
             const { startMs, endMs } = computeWindow()
-            return computeTrendSeries(granularity(), Date.now(), getMonthCache, fetchDailyTotals, {
+            const referenceNow = trendsMode() === "lock" ? trendsLockAnchor() : Math.max(trendsClock(), Date.now())
+            return computeTrendSeries(granularity(), referenceNow, getMonthCache, fetchDailyTotals, {
               mode: trendsMode(),
               periodStartMs: startMs,
               periodEndMs: endMs,
@@ -463,7 +479,12 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
               return true
             }
             if (key === "l") {
-              setTrendsMode(m => (m === "follow" ? "lock" : "follow"))
+              const next = trendsMode() === "follow" ? "lock" : "follow"
+              if (next === "lock") setTrendsLockAnchor(Date.now())
+              setTrendsMode(next)
+              // Force the trends memo to reload immediately (follow snaps to
+              // now, lock snaps to the selected period) without waiting a tick.
+              setTrendsClock(Date.now())
               return true
             }
             if (key === "h") {
@@ -674,6 +695,9 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
             // is owned by the shared export controller now.
 
             onMount(() => {
+              // Register the live-clock tick first so it never displaces the
+              // delayed data load below as the last scheduled timer.
+              scheduleTrendsTick()
               cleanupKeyLayer = registerDialogKeyLayer(host, {
                 priority: 1,
                 bindings: usageBindings,

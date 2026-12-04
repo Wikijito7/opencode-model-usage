@@ -397,8 +397,20 @@ function UsageSidebar(props: UsageSidebarProps) {
           <text fg={fg}><strong>{providerLabel()}</strong></text>
           {familyScopeLabel() ? <text fg={muted}>{familyScopeLabel()}</text> : null}
           <text fg={muted}>Cost estimation</text>
-          <text fg={fg}>{("↑ " + totals().peakInputTokens.toLocaleString() + " tokens").padEnd(26) + "$" + totals().inputCost.toFixed(2)}</text>
-          <text fg={fg}>{("↓ " + totals().outputTokens.toLocaleString() + " tokens").padEnd(26) + "$" + totals().outputCost.toFixed(2)}</text>
+          {/*
+            ↑ is billed (non-cached) input. Cache-read tokens are the cached
+            context re-sent on every call, so their family-wide sum is not a
+            measure of how much the user typed; showing it as ↑ inflated the
+            line by orders of magnitude (191M vs ~2M billed). Cache read is
+            reported on its own ◎ line, matching the /usage dialog. The $
+            shard stays input-side (billed + cache pricing); tokens are
+            billed-only.
+          */}
+          <text fg={fg}>{("↑ Billed input " + (totals().nonCachedInput ?? 0).toLocaleString() + " tokens").padEnd(32) + " $" + totals().inputCost.toFixed(2)}</text>
+          <text fg={fg}>{("↓ Output " + totals().outputTokens.toLocaleString() + " tokens").padEnd(32) + " $" + totals().outputCost.toFixed(2)}</text>
+          {(totals().cacheRead ?? 0) > 0 ? (
+            <text fg={muted}>{"◎ Cached read " + (totals().cacheRead ?? 0).toLocaleString() + " tokens"}</text>
+          ) : null}
           {cacheHitRate() !== null ? (
             <text fg={fg}>{cacheHitRate() + "% cache hit"}</text>
           ) : null}
@@ -409,7 +421,7 @@ function UsageSidebar(props: UsageSidebarProps) {
             <text fg={muted}>{"✦ " + (totals().reasoningTokens ?? 0).toLocaleString() + " reasoning"}</text>
           ) : null}
           <text fg={fg}>
-            {"Total".padEnd(26) + "$" + ((totals().inputCost ?? 0) + (totals().outputCost ?? 0)).toFixed(2)}
+            {"Total".padEnd(32) + " $" + ((totals().inputCost ?? 0) + (totals().outputCost ?? 0)).toFixed(2)}
           </text>
           {isCopilotActive() ? (
             <>

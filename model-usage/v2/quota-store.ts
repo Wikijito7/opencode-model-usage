@@ -17,10 +17,13 @@
  *   stops it when the last sidebar releases it), never one timer per mount.
  *
  * This module is host-free apart from Solid signals: it does not import the
- * plugin context or JSX, so it can be unit-tested in isolation later.
+ * plugin context or JSX, so it can be unit-tested in isolation later. The
+ * Solid import goes through `./solid-runtime` because only `.tsx` modules are
+ * rewritten to the host's Solid runtime; a direct `solid-js` import in a plain
+ * `.ts` file cannot be resolved from the deployed plugin directory.
  */
 
-import { createSignal } from "solid-js"
+import { createSignal } from "./solid-runtime"
 import type { CopilotQuotaInfo, GoQuotaInfo } from "../types"
 import { clearGoAuthCache, fetchGoQuota, fetchQuotaInfo, getGoAuthCached } from "../quota"
 import { log as logFn } from "../helpers/debug"

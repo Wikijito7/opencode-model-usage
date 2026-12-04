@@ -159,6 +159,44 @@ describe("FamilyUsageSidebar", () => {
     expect(injected.inputCost + injected.outputCost).toBeCloseTo(6, 10)
   })
 
+  it("keeps billed input and cached read separate for a cache-heavy family", () => {
+    familyState.snapshot = {
+      totals: totals({
+        cost: 20,
+        tokensInput: 2_000_000,
+        tokensOutput: 345_678,
+        tokensCacheRead: 189_000_000,
+        tokensCacheWrite: 0,
+        tokensReasoning: 0,
+        tokens: 191_345_678,
+      }),
+      breakdown: [
+        {
+          providerID: "anthropic",
+          modelID: "claude",
+          cost: 20,
+          tokensInput: 2_000_000,
+          tokensOutput: 345_678,
+          tokensCacheRead: 189_000_000,
+          tokensCacheWrite: 0,
+          tokensReasoning: 0,
+          tokens: 191_345_678,
+          messages: 3,
+        },
+      ],
+    }
+    const h = makeHarness({ sessionID: "root" })
+
+    const injected = readInjected(render(h)) as SidebarTotals
+
+    // The sidebar's billed line reads `nonCachedInput`, never the aggregate.
+    expect(injected.nonCachedInput).toBe(2_000_000)
+    expect(injected.cacheRead).toBe(189_000_000)
+    expect(injected.peakInputTokens).toBe(191_000_000)
+    expect(injected.nonCachedInput).not.toBe(injected.peakInputTokens)
+    expect(injected.inputCost + injected.outputCost).toBeCloseTo(20, 10)
+  })
+
   it("passes the root session id to the loader", () => {
     familyState.snapshot = { totals: totals({ sessionID: "root" }), breakdown: breakdown() }
     const h = makeHarness({ sessionID: "grandchild", roots: { grandchild: "root" } })

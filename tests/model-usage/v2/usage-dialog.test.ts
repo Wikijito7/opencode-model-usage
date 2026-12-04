@@ -43,6 +43,15 @@ const dbState = {
   topSessionCalls: 0,
 }
 
+/**
+ * Records the reference instants passed to `computeTrendSeries` so the dialog's
+ * follow/lock clock policy can be asserted without inspecting Solid internals.
+ * Every other export delegates to the real domain module.
+ */
+const trendState = {
+  nowCalls: [] as number[],
+}
+
 mock.module(join(root, "cache.ts"), () => ({
   MS_PER_DAY: 86_400_000,
   CACHE_TTL_MS: 60_000,
@@ -172,11 +181,20 @@ type UsageModule = typeof import("@model-usage/v2/usage")
 let usage: UsageModule
 
 beforeAll(async () => {
+  const realUsageDomain = require(join(root, "usage-domain.ts") + "?real") as typeof import("@model-usage/usage-domain")
+  mock.module("@model-usage/usage-domain", () => ({
+    ...realUsageDomain,
+    computeTrendSeries: (...args: Parameters<typeof realUsageDomain.computeTrendSeries>) => {
+      trendState.nowCalls.push(args[1])
+      return realUsageDomain.computeTrendSeries(...args)
+    },
+  }))
   usage = await import("@model-usage/v2/usage")
 })
 
 beforeEach(() => {
   setSystemTime(new Date(NOW))
+  trendState.nowCalls = []
   scrollDims.scrollHeight = 1000
   scrollDims.clientHeight = 100
   scrollDims.scrollTop = 0
@@ -441,6 +459,69 @@ describe("usage trends lock", () => {
       if (previous === undefined) delete process.env.OPENCODE_MODEL_USAGE_TRENDS_MODE
       else process.env.OPENCODE_MODEL_USAGE_TRENDS_MODE = previous
     }
+  })
+
+  it("advances the follow window with the live clock on every 30s tick", async () => {
+    dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
+    await withHarness(async (h) => {
+      await h.run()
+      await h.runCommand("usage.trends")
+      const render = h.getRender()
+      if (!render) throw new Error("render callback was not captured")
+
+      render()
+      expect(trendState.nowCalls.at(-1)).toBe(NOW)
+      expect(collectText(render()).join("")).toContain("following now")
+
+      const ticksBefore = h.timerDelays.filter((ms) => ms === 30_000).length
+      expect(ticksBefore).toBeGreaterThanOrEqual(1)
+      const tickIndex = h.timerDelays.indexOf(30_000)
+
+      setSystemTime(new Date(NOW + 30_000))
+      h.timers[tickIndex]()
+
+      // The follow tick immediately reschedules itself for the next interval.
+      expect(h.timerDelays.filter((ms) => ms === 30_000).length).toBe(ticksBefore + 1)
+
+      render()
+      expect(trendState.nowCalls.at(-1)).toBe(NOW + 30_000)
+    })
+  })
+
+  it("freezes the lock anchor across ticks and snaps back to live on unlock", async () => {
+    dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
+    await withHarness(async (h) => {
+      await h.run()
+      await h.runCommand("usage.trends")
+      const render = h.getRender()
+      if (!render) throw new Error("render callback was not captured")
+      render()
+      expect(trendState.nowCalls.at(-1)).toBe(NOW)
+
+      // Move the wall clock forward, then lock. No 30s tick fires here: the
+      // toggle itself must reload against the instant lock was engaged.
+      const anchor = NOW + 45_000
+      setSystemTime(new Date(anchor))
+      await h.runCommand("usage.toggleTrendsLock")
+      render()
+      expect(trendState.nowCalls.at(-1)).toBe(anchor)
+      expect(collectText(render()).join("")).toContain("locked to period")
+
+      // A later live tick moves the follow clock but must not move the anchor.
+      setSystemTime(new Date(NOW + 300_000))
+      const tickIndex = h.timerDelays.lastIndexOf(30_000)
+      expect(tickIndex).toBeGreaterThanOrEqual(0)
+      h.timers[tickIndex]()
+      render()
+      expect(trendState.nowCalls.at(-1)).toBe(anchor)
+      expect(collectText(render()).join("")).toContain("locked to period")
+
+      // Unlocking reloads immediately at the live clock, not the frozen anchor.
+      await h.runCommand("usage.toggleTrendsLock")
+      render()
+      expect(trendState.nowCalls.at(-1)).toBe(NOW + 300_000)
+      expect(collectText(render()).join("")).toContain("following now")
+    })
   })
 })
 

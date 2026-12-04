@@ -5,11 +5,14 @@
  * list (`message-adapter.toLegacyMessages`) so the v2 sidebar reads the v2 data
  * API reactively while the maths stays testable and host-free.
  *
- * Semantics mirror the v1 sidebar:
- * - `peakInputTokens` = max per-call (input + cache read): the cache read is the
- *   full cached context re-sent every call, so summing it inflates the count.
+ * Semantics:
+ * - `nonCachedInput` = sum of billed input tokens (the sidebar's ↑ line).
+ * - `cacheRead` = sum of cached input tokens, shown on its own ◎ line: the
+ *   cache read is the full cached context re-sent every call, so folding it
+ *   into ↑ inflates the count by orders of magnitude.
+ * - `peakInputTokens` = max per-call context (input + cache read) in the
+ *   in-memory path; the DB family aggregate can only sum the session columns.
  * - `outputTokens` = sum of assistant output tokens.
- * - `cacheRead` / `nonCachedInput` feed the cache-hit-rate line.
  * - cost is split price-weighted using the v2 `ModelInfo.cost` tiers, falling
  *   back to a token-proportional split when no pricing is found.
  */
@@ -75,7 +78,13 @@ export interface PricingEntry {
 }
 
 export interface SidebarTotals {
-  /** Largest context (input + cache read) observed; DB-derived totals use the aggregate. */
+  /**
+   * Largest context (input + cache read) observed in a session. The DB-derived
+   * family aggregate has no per-call maximum, so it falls back to the summed
+   * context there — never render this as "input tokens": cache read is the
+   * full context re-sent every call and its sum dwarfs the billed input. The
+   * sidebar's ↑ line uses `nonCachedInput` and shows `cacheRead` separately.
+   */
   peakInputTokens: number
   /** Assistant output tokens (reasoning, when reported, is a subset). */
   outputTokens: number
@@ -441,6 +450,12 @@ export function sumSidebarTotals(list: readonly SidebarTotals[]): SidebarTotals 
  * tiers. When the split cannot be reconciled with the session cost (e.g. a
  * family whose messages are not in the newer dataset), the cost is scaled to
  * the session total so the sidebar never under/over-counts.
+ *
+ * `nonCachedInput` is the billed input (`session.tokens_input` excludes
+ * cache); `cacheRead` is exposed separately. `peakInputTokens` is the only
+ * field the aggregation cannot derive: the session columns are cumulative
+ * sums, so it receives `input + cache read` as a raw context aggregate. The
+ * sidebar deliberately does not render it (see `SidebarTotals`).
  */
 export function sidebarTotalsFromFamily(
   totals: FamilyTotals,
