@@ -9,8 +9,12 @@ import {
   fetchRootSessionTimestamps,
   getEarliestUsageDate,
   queryDailyTotals,
+  queryFamilyModelBreakdown,
+  queryFamilyTotals,
   queryTopSessions,
   queryUsage,
+  type FamilyModelUsage,
+  type FamilyTotals,
   type RawUsageRow,
   type TopSession,
   type UsageSchemaInfo,
@@ -1455,5 +1459,728 @@ describe("read-only guarantees", () => {
     const first = fetchRawRows(setup.dbPath, START, END)
     const second = fetchRawRows(setup.dbPath, START, END)
     expect(second).toEqual(first)
+  })
+})
+
+// ─── Session family (root + descendants) ─────────────────────────────────────
+//
+// A family is one root session plus every transitive subagent descended from it.
+// `queryFamilyTotals` aggregates session columns (cost/tokens/cache) over that
+// subtree; `queryFamilyModelBreakdown` aggregates assistant messages over it.
+// The fixtures below include a root → child → grandchild chain, a sibling root,
+// and (for hybrid DBs) a second generation of the same IDs so double counting
+// is observable.
+
+const FAMILY_BASE = Date.UTC(2026, 6, 6, 0, 0, 0)
+const FAMILY_DAY = 86_400_000
+
+type FamilySessionOverrides = Partial<{
+  title: string
+  cost: number
+  tokensInput: number
+  tokensOutput: number
+  tokensReasoning: number
+  tokensCacheRead: number
+  tokensCacheWrite: number
+}>
+
+/** v1 family DB: `message` + `session`, message rows carry `session_id`. */
+function setupFamilyV1Db(): TestDb {
+  return setupCustomDb([
+    `CREATE TABLE message (time_created INTEGER, session_id TEXT, data TEXT)`,
+    `CREATE TABLE session ${SESSION_TABLE_SQL}`,
+  ])
+}
+
+/** v2 family DB: `session_message` + `session_v2`, messages carry `session_id`. */
+function setupFamilyV2Db(): TestDb {
+  return setupCustomDb([
+    `CREATE TABLE session_message (type TEXT, time_created INTEGER, session_id TEXT, data TEXT)`,
+    `CREATE TABLE session_v2 ${SESSION_TABLE_SQL}`,
+  ])
+}
+
+/** Hybrid family DB exposing both generations, each with `session_id`. */
+function setupFamilyHybridDb(): TestDb {
+  return setupCustomDb([
+    `CREATE TABLE message (time_created INTEGER, session_id TEXT, data TEXT)`,
+    `CREATE TABLE session ${SESSION_TABLE_SQL}`,
+    `CREATE TABLE session_message (type TEXT, time_created INTEGER, session_id TEXT, data TEXT)`,
+    `CREATE TABLE session_v2 ${SESSION_TABLE_SQL}`,
+  ])
+}
+
+function insertFamilySession(
+  dbPath: string,
+  table: "session" | "session_v2",
+  id: string,
+  parentId: string | null,
+  timeCreated: number,
+  overrides: FamilySessionOverrides = {},
+) {
+  const db = new Database(dbPath)
+  try {
+    db.run(
+      `INSERT INTO ${table} (
+        id, parent_id, time_created, title, cost,
+        tokens_input, tokens_output, tokens_reasoning,
+        tokens_cache_read, tokens_cache_write,
+        project_id, time_compacting
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        parentId,
+        timeCreated,
+        overrides.title ?? "",
+        overrides.cost ?? 0,
+        overrides.tokensInput ?? 0,
+        overrides.tokensOutput ?? 0,
+        overrides.tokensReasoning ?? 0,
+        overrides.tokensCacheRead ?? 0,
+        overrides.tokensCacheWrite ?? 0,
+        "",
+        0,
+      ],
+    )
+  } finally {
+    db.close()
+  }
+}
+
+function insertFamilyV1Message(
+  dbPath: string,
+  sessionId: string,
+  timeCreated: number,
+  data: Record<string, unknown>,
+) {
+  const db = new Database(dbPath)
+  try {
+    db.run(`INSERT INTO message (time_created, session_id, data) VALUES (?, ?, ?)`, [
+      timeCreated,
+      sessionId,
+      JSON.stringify(data),
+    ])
+  } finally {
+    db.close()
+  }
+}
+
+function insertFamilyV2Message(
+  dbPath: string,
+  sessionId: string,
+  timeCreated: number,
+  type: string,
+  data: Record<string, unknown>,
+) {
+  const db = new Database(dbPath)
+  try {
+    db.run(
+      `INSERT INTO session_message (type, time_created, session_id, data) VALUES (?, ?, ?, ?)`,
+      [type, timeCreated, sessionId, JSON.stringify(data)],
+    )
+  } finally {
+    db.close()
+  }
+}
+
+function v1FamilyData(
+  modelID: string,
+  providerID: string,
+  cost: number,
+  input: number,
+  output: number,
+  cacheRead = 0,
+  cacheWrite = 0,
+  role = "assistant",
+): Record<string, unknown> {
+  return {
+    role,
+    modelID,
+    providerID,
+    cost,
+    tokens: { input, output, cache: { read: cacheRead, write: cacheWrite } },
+  }
+}
+
+function v2FamilyData(
+  modelID: string,
+  providerID: string,
+  cost: number,
+  input: number,
+  output: number,
+  cacheRead = 0,
+  cacheWrite = 0,
+): Record<string, unknown> {
+  return {
+    model: { id: modelID, providerID },
+    cost,
+    tokens: { input, output, cache: { read: cacheRead, write: cacheWrite } },
+  }
+}
+
+/** Seed the canonical v1 family: root → child → grandchild, plus a sibling root. */
+function seedV1Family(dbPath: string) {
+  insertFamilySession(dbPath, "session", "root", null, FAMILY_BASE, {
+    title: "root", cost: 1, tokensInput: 100, tokensOutput: 50,
+    tokensReasoning: 7, tokensCacheRead: 10, tokensCacheWrite: 5,
+  })
+  insertFamilySession(dbPath, "session", "child", "root", FAMILY_BASE + 1000, {
+    title: "child", cost: 2, tokensInput: 200, tokensOutput: 100,
+    tokensReasoning: 11, tokensCacheRead: 20, tokensCacheWrite: 10,
+  })
+  insertFamilySession(dbPath, "session", "grand", "child", FAMILY_BASE + 2000, {
+    title: "grand", cost: 4, tokensInput: 400, tokensOutput: 200,
+    tokensReasoning: 13, tokensCacheRead: 40, tokensCacheWrite: 20,
+  })
+  insertFamilySession(dbPath, "session", "other", null, FAMILY_BASE + 3000, {
+    title: "other", cost: 5, tokensInput: 10, tokensOutput: 10,
+  })
+}
+
+/** Seed the same family shape into `session_v2` with distinct values. */
+function seedV2Family(dbPath: string, base: number = FAMILY_BASE) {
+  insertFamilySession(dbPath, "session_v2", "root", null, base, {
+    title: "root", cost: 9, tokensInput: 900, tokensOutput: 450,
+    tokensReasoning: 90, tokensCacheRead: 90, tokensCacheWrite: 45,
+  })
+  insertFamilySession(dbPath, "session_v2", "child", "root", base + 1000, {
+    title: "child", cost: 18, tokensInput: 1800, tokensOutput: 900,
+    tokensReasoning: 180, tokensCacheRead: 180, tokensCacheWrite: 90,
+  })
+  insertFamilySession(dbPath, "session_v2", "grand", "child", base + 2000, {
+    title: "grand", cost: 36, tokensInput: 3600, tokensOutput: 1800,
+    tokensReasoning: 360, tokensCacheRead: 360, tokensCacheWrite: 180,
+  })
+  insertFamilySession(dbPath, "session_v2", "other", null, base + 3000, {
+    title: "other", cost: 5, tokensInput: 10, tokensOutput: 10,
+  })
+}
+
+describe("queryFamilyTotals", () => {
+  let setup: TestDb
+
+  afterEach(() => {
+    setup?.cleanup()
+  })
+
+  function expectTotals(result: FamilyTotals | null | { error: string }): FamilyTotals {
+    if (!result || "error" in result) throw new Error(`expected family totals, got ${JSON.stringify(result)}`)
+    return result
+  }
+
+  it("sums root + children + grandchildren and excludes unrelated families", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+
+    const totals = expectTotals(queryFamilyTotals(setup.dbPath, "root"))
+    expect(totals.sessionID).toBe("root")
+    expect(totals.sessionCount).toBe(3)
+    expect(totals.cost).toBeCloseTo(7, 6)
+    expect(totals.tokensInput).toBe(700)
+    expect(totals.tokensOutput).toBe(350)
+    expect(totals.tokensReasoning).toBe(31)
+    expect(totals.tokensCacheRead).toBe(70)
+    expect(totals.tokensCacheWrite).toBe(35)
+    // tokens = input + output + cache read + cache write (reasoning excluded).
+    expect(totals.tokens).toBe(1155)
+  })
+
+  it("aggregates a subtree when the caller passes a subagent as the root", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+
+    const totals = expectTotals(queryFamilyTotals(setup.dbPath, "child"))
+    expect(totals.sessionCount).toBe(2)
+    expect(totals.cost).toBeCloseTo(6, 6)
+    expect(totals.tokensInput).toBe(600)
+    expect(totals.tokensOutput).toBe(300)
+    expect(totals.tokensReasoning).toBe(24)
+    expect(totals.tokensCacheRead).toBe(60)
+    expect(totals.tokensCacheWrite).toBe(30)
+    expect(totals.tokens).toBe(990)
+  })
+
+  it("applies the half-open time window to each session's time_created", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+
+    // Excludes the grandchild (FAMILY_BASE + 2000 at the exclusive end).
+    const totals = expectTotals(
+      queryFamilyTotals(setup.dbPath, "root", FAMILY_BASE, FAMILY_BASE + 1500),
+    )
+    expect(totals.sessionCount).toBe(2)
+    expect(totals.cost).toBeCloseTo(3, 6)
+    expect(totals.tokensInput).toBe(300)
+    expect(totals.tokensOutput).toBe(150)
+    expect(totals.tokens).toBe(495)
+  })
+
+  it("returns null for an unknown session", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+
+    expect(queryFamilyTotals(setup.dbPath, "does-not-exist")).toBeNull()
+  })
+
+  it("returns null when the window excludes the whole family", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+
+    const start = FAMILY_BASE + 10 * FAMILY_DAY
+    expect(queryFamilyTotals(setup.dbPath, "root", start, start + FAMILY_DAY)).toBeNull()
+  })
+
+  it("treats absent cache/reasoning columns as zero and tokens as input+output", () => {
+    setup = setupCustomDb([
+      `CREATE TABLE session (
+        id TEXT, parent_id TEXT, time_created INTEGER, title TEXT,
+        cost REAL, tokens_input INTEGER, tokens_output INTEGER
+      )`,
+      `CREATE TABLE message (time_created INTEGER, session_id TEXT, data TEXT)`,
+    ])
+    const db = new Database(setup.dbPath)
+    try {
+      const insert = db.query(
+        `INSERT INTO session (id, parent_id, time_created, title, cost, tokens_input, tokens_output)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      insert.run("root", null, FAMILY_BASE, "root", 1, 100, 50)
+      insert.run("child", "root", FAMILY_BASE + 1000, "child", 2, 200, 100)
+    } finally {
+      db.close()
+    }
+
+    const totals = expectTotals(queryFamilyTotals(setup.dbPath, "root"))
+    expect(totals.sessionCount).toBe(2)
+    expect(totals.cost).toBeCloseTo(3, 6)
+    expect(totals.tokensReasoning).toBe(0)
+    expect(totals.tokensCacheRead).toBe(0)
+    expect(totals.tokensCacheWrite).toBe(0)
+    expect(totals.tokens).toBe(450)
+  })
+
+  it("reads a pure v2 database (session_v2 family)", () => {
+    setup = setupFamilyV2Db()
+    seedV2Family(setup.dbPath)
+
+    const totals = expectTotals(queryFamilyTotals(setup.dbPath, "root"))
+    expect(totals.sessionCount).toBe(3)
+    expect(totals.cost).toBeCloseTo(63, 6)
+    expect(totals.tokensInput).toBe(6300)
+    expect(totals.tokensOutput).toBe(3150)
+    expect(totals.tokensCacheRead).toBe(630)
+    expect(totals.tokensCacheWrite).toBe(315)
+    expect(totals.tokens).toBe(10_395)
+  })
+
+  it("hybrid: reads only the newest session family (never sums v1 + v2)", () => {
+    setup = setupFamilyHybridDb()
+    seedV1Family(setup.dbPath)
+    // v2 rows are newer → v2 becomes primary for the session family.
+    seedV2Family(setup.dbPath, FAMILY_BASE + 10_000)
+
+    const totals = expectTotals(queryFamilyTotals(setup.dbPath, "root"))
+    // v2-only values (63), not v1+v2 (70).
+    expect(totals.cost).toBeCloseTo(63, 6)
+    expect(totals.tokensInput).toBe(6300)
+    expect(totals.sessionCount).toBe(3)
+  })
+
+  it("hybrid: falls back to v1 when the newest family lacks the session", () => {
+    setup = setupFamilyHybridDb()
+    seedV1Family(setup.dbPath)
+    seedV2Family(setup.dbPath, FAMILY_BASE + 10_000)
+    insertFamilySession(setup.dbPath, "session", "legacy-only", null, FAMILY_BASE + 500, {
+      title: "legacy", cost: 8, tokensInput: 80, tokensOutput: 40,
+    })
+
+    const totals = expectTotals(queryFamilyTotals(setup.dbPath, "legacy-only"))
+    expect(totals.sessionCount).toBe(1)
+    expect(totals.cost).toBeCloseTo(8, 6)
+    expect(totals.tokensInput).toBe(80)
+    expect(totals.tokensOutput).toBe(40)
+  })
+
+  it("returns null (no throw) for an unsupported schema", () => {
+    setup = setupCustomDb([`CREATE TABLE unrelated (id INTEGER)`])
+    expect(queryFamilyTotals(setup.dbPath, "root")).toBeNull()
+  })
+
+  it("is read-only: path-based family queries never mutate the database", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+    const before = snapshotDb(setup.dbPath)
+    queryFamilyTotals(setup.dbPath, "root")
+    queryFamilyModelBreakdown(setup.dbPath, "root")
+    expect(snapshotDb(setup.dbPath)).toEqual(before)
+  })
+})
+
+describe("queryFamilyModelBreakdown", () => {
+  let setup: TestDb
+
+  afterEach(() => {
+    setup?.cleanup()
+  })
+
+  function expectRows(result: FamilyModelUsage[] | { error: string }): FamilyModelUsage[] {
+    if ("error" in result) throw new Error(`expected breakdown rows, got ${result.error}`)
+    return result
+  }
+
+  /** Seed assistant messages across the family, plus noise to be excluded. */
+  function seedV1FamilyMessages(dbPath: string) {
+    insertFamilyV1Message(dbPath, "root", FAMILY_BASE + 10, v1FamilyData("gpt-4", "copilot", 0.1, 100, 50, 10, 5))
+    insertFamilyV1Message(dbPath, "root", FAMILY_BASE + 20, v1FamilyData("gpt-4", "copilot", 0.2, 200, 100, 20, 10))
+    insertFamilyV1Message(dbPath, "child", FAMILY_BASE + 1010, v1FamilyData("gpt-4", "copilot", 0.3, 50, 25, 5, 2))
+    insertFamilyV1Message(dbPath, "grand", FAMILY_BASE + 2010, v1FamilyData("claude-3", "anthropic", 0.5, 10, 5, 1, 1))
+    // Noise: a user message inside the family and an assistant message outside it.
+    insertFamilyV1Message(dbPath, "root", FAMILY_BASE + 30, v1FamilyData("ignored", "ignored", 99, 9999, 9999, 999, 999, "user"))
+    insertFamilyV1Message(dbPath, "other", FAMILY_BASE + 3010, v1FamilyData("other", "other", 9, 900, 900))
+  }
+
+  function seedV2FamilyMessages(dbPath: string) {
+    insertFamilyV2Message(dbPath, "root", FAMILY_BASE + 10, "assistant", v2FamilyData("gpt-4", "copilot", 0.1, 100, 50, 10, 5))
+    insertFamilyV2Message(dbPath, "child", FAMILY_BASE + 1010, "assistant", v2FamilyData("gpt-4", "copilot", 0.2, 200, 100, 20, 10))
+    insertFamilyV2Message(dbPath, "grand", FAMILY_BASE + 2010, "assistant", v2FamilyData("claude-3", "anthropic", 0.3, 10, 5, 1, 1))
+    insertFamilyV2Message(dbPath, "root", FAMILY_BASE + 30, "user", v2FamilyData("ignored", "ignored", 99, 9999, 9999, 999, 999))
+    insertFamilyV2Message(dbPath, "other", FAMILY_BASE + 3010, "assistant", v2FamilyData("other", "other", 9, 900, 900))
+  }
+
+  it("groups assistant usage by model across the whole family", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+    seedV1FamilyMessages(setup.dbPath)
+
+    const rows = expectRows(queryFamilyModelBreakdown(setup.dbPath, "root"))
+    expect(rows).toHaveLength(2) // gpt-4 row + claude row; noise excluded
+
+    const gpt = rows[0]
+    expect(gpt.providerID).toBe("copilot")
+    expect(gpt.modelID).toBe("gpt-4")
+    expect(gpt.cost).toBeCloseTo(0.6, 6)
+    expect(gpt.tokensInput).toBe(350)
+    expect(gpt.tokensOutput).toBe(175)
+    expect(gpt.tokensCacheRead).toBe(35)
+    expect(gpt.tokensCacheWrite).toBe(17)
+    expect(gpt.messages).toBe(3)
+    expect(gpt.tokens).toBe(577)
+
+    const claude = rows[1]
+    expect(claude.providerID).toBe("anthropic")
+    expect(claude.modelID).toBe("claude-3")
+    expect(claude.cost).toBeCloseTo(0.5, 6)
+    expect(claude.tokensInput).toBe(10)
+    expect(claude.tokensOutput).toBe(5)
+    expect(claude.tokensCacheRead).toBe(1)
+    expect(claude.tokensCacheWrite).toBe(1)
+    expect(claude.messages).toBe(1)
+    expect(claude.tokens).toBe(17)
+  })
+
+  it("orders rows by raw token total descending (cache included)", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+    seedV1FamilyMessages(setup.dbPath)
+
+    const rows = expectRows(queryFamilyModelBreakdown(setup.dbPath, "root"))
+    expect(rows[0].tokens).toBeGreaterThan(rows[1].tokens)
+    expect(rows.map((r) => r.modelID)).toEqual(["gpt-4", "claude-3"])
+  })
+
+  it("applies the half-open message time window", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+    seedV1FamilyMessages(setup.dbPath)
+
+    // Excludes both root messages at FAMILY_BASE + 10 / +20.
+    const rows = expectRows(
+      queryFamilyModelBreakdown(setup.dbPath, "root", FAMILY_BASE + 1000, FAMILY_BASE + FAMILY_DAY),
+    )
+    expect(rows).toHaveLength(2)
+    expect(rows[0].modelID).toBe("gpt-4")
+    expect(rows[0].messages).toBe(1)
+    expect(rows[0].tokens).toBe(82) // 50 + 25 + 5 + 2
+    expect(rows[1].modelID).toBe("claude-3")
+    expect(rows[1].messages).toBe(1)
+    expect(rows[1].tokens).toBe(17)
+  })
+
+  it("returns an empty array for an unknown session", () => {
+    setup = setupFamilyV1Db()
+    seedV1FamilyMessages(setup.dbPath)
+
+    expect(expectRows(queryFamilyModelBreakdown(setup.dbPath, "nope"))).toEqual([])
+  })
+
+  it("reads v2 messages via data.model.id / data.model.providerID and cache tokens", () => {
+    setup = setupFamilyV2Db()
+    seedV2Family(setup.dbPath)
+    seedV2FamilyMessages(setup.dbPath)
+
+    const rows = expectRows(queryFamilyModelBreakdown(setup.dbPath, "root"))
+    expect(rows).toHaveLength(2)
+
+    const gpt = rows[0]
+    expect(gpt.providerID).toBe("copilot")
+    expect(gpt.modelID).toBe("gpt-4")
+    expect(gpt.cost).toBeCloseTo(0.3, 6)
+    expect(gpt.tokensInput).toBe(300)
+    expect(gpt.tokensOutput).toBe(150)
+    expect(gpt.tokensCacheRead).toBe(30)
+    expect(gpt.tokensCacheWrite).toBe(15)
+    expect(gpt.messages).toBe(2)
+    expect(gpt.tokens).toBe(495)
+  })
+
+  it("excludes non-assistant v2 `type` rows", () => {
+    setup = setupFamilyV2Db()
+    seedV2Family(setup.dbPath)
+    seedV2FamilyMessages(setup.dbPath)
+
+    const rows = expectRows(queryFamilyModelBreakdown(setup.dbPath, "root"))
+    expect(rows.some((r) => r.modelID === "ignored")).toBe(false)
+  })
+
+  it("hybrid: reads only the newest message family (never sums v1 + v2)", () => {
+    setup = setupFamilyHybridDb()
+    seedV1Family(setup.dbPath)
+    seedV2Family(setup.dbPath, FAMILY_BASE + 10_000)
+    // v1 message is older → v2 is the newest message dataset.
+    insertFamilyV1Message(setup.dbPath, "root", FAMILY_BASE + 10, v1FamilyData("gpt-4", "copilot", 0.1, 10, 5))
+    insertFamilyV2Message(setup.dbPath, "root", FAMILY_BASE + 20, "assistant", v2FamilyData("gpt-4", "copilot", 0.9, 90, 45))
+
+    const rows = expectRows(queryFamilyModelBreakdown(setup.dbPath, "root"))
+    expect(rows).toHaveLength(1)
+    expect(rows[0].cost).toBeCloseTo(0.9, 6) // not 1.0
+    expect(rows[0].tokensInput).toBe(90) // not 100
+    expect(rows[0].messages).toBe(1)
+  })
+
+  it("hybrid: falls back to v1 when the newest family has no rows for the session", () => {
+    setup = setupFamilyHybridDb()
+    seedV1Family(setup.dbPath)
+    seedV2Family(setup.dbPath, FAMILY_BASE + 10_000)
+    insertFamilyV1Message(setup.dbPath, "root", FAMILY_BASE + 10, v1FamilyData("gpt-4", "copilot", 0.66, 66, 33))
+    // v2 is globally newest (primary) but only has a message for another session.
+    insertFamilyV2Message(setup.dbPath, "other", FAMILY_BASE + 5000, "assistant", v2FamilyData("gpt-4", "copilot", 0.99, 99, 99))
+
+    const rows = expectRows(queryFamilyModelBreakdown(setup.dbPath, "root"))
+    expect(rows).toHaveLength(1)
+    expect(rows[0].cost).toBeCloseTo(0.66, 6)
+    expect(rows[0].tokensInput).toBe(66)
+  })
+
+  it("returns an empty array (no throw) for an unsupported schema", () => {
+    setup = setupCustomDb([`CREATE TABLE unrelated (id INTEGER)`])
+    expect(expectRows(queryFamilyModelBreakdown(setup.dbPath, "root"))).toEqual([])
+  })
+})
+
+describe("queryTopSessions family aggregation", () => {
+  let setup: TestDb
+
+  afterEach(() => {
+    setup?.cleanup()
+  })
+
+  function expectSessions(result: { sessions: TopSession[] } | { error: string }): TopSession[] {
+    if ("error" in result) throw new Error(`expected sessions result, got ${result.error}`)
+    return result.sessions
+  }
+
+  it("attributes subagent cost and tokens to the root session", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+
+    const sessions = expectSessions(queryTopSessions(setup.dbPath, FAMILY_BASE, FAMILY_BASE + FAMILY_DAY, "cost"))
+    expect(sessions.map((s) => s.id)).toEqual(["root", "other"])
+
+    const root = sessions[0]
+    expect(root.cost).toBeCloseTo(7, 6) // 1 + 2 + 4
+    expect(root.tokensInput).toBe(700)
+    expect(root.tokensOutput).toBe(350)
+    expect(root.tokens).toBe(1050) // input + output
+  })
+
+  it("sorts by family token totals when sort is 'tokens'", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+
+    const sessions = expectSessions(queryTopSessions(setup.dbPath, FAMILY_BASE, FAMILY_BASE + FAMILY_DAY, "tokens"))
+    expect(sessions[0].id).toBe("root")
+    expect(sessions[0].tokens).toBe(1050)
+  })
+
+  it("counts direct children only in subagentCount", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+
+    const sessions = expectSessions(queryTopSessions(setup.dbPath, FAMILY_BASE, FAMILY_BASE + FAMILY_DAY, "cost"))
+    expect(sessions.find((s) => s.id === "root")?.subagentCount).toBe(1) // child only, not grandchild
+    expect(sessions.find((s) => s.id === "other")?.subagentCount).toBe(0)
+  })
+
+  it("filters roots by their own time but still sums descendants outside the window", () => {
+    setup = setupFamilyV1Db()
+    seedV1Family(setup.dbPath)
+
+    // Window excludes the grandchild and sibling root, but root's family sum is complete.
+    const sessions = expectSessions(
+      queryTopSessions(setup.dbPath, FAMILY_BASE, FAMILY_BASE + 1500, "cost"),
+    )
+    expect(sessions.map((s) => s.id)).toEqual(["root"])
+    expect(sessions[0].cost).toBeCloseTo(7, 6)
+    expect(sessions[0].tokens).toBe(1050)
+  })
+
+  it("reads a pure v2 database and sums the session_v2 family", () => {
+    setup = setupFamilyV2Db()
+    seedV2Family(setup.dbPath)
+
+    const sessions = expectSessions(queryTopSessions(setup.dbPath, FAMILY_BASE, FAMILY_BASE + FAMILY_DAY, "cost"))
+    expect(sessions.map((s) => s.id)).toEqual(["root", "other"])
+    expect(sessions[0].cost).toBeCloseTo(63, 6)
+    expect(sessions[0].tokens).toBe(9450) // 6300 + 3150
+    expect(sessions[0].subagentCount).toBe(1)
+  })
+
+  it("hybrid: leaderboard uses only the newest session family (no v1 + v2 sum)", () => {
+    setup = setupFamilyHybridDb()
+    seedV1Family(setup.dbPath)
+    insertFamilySession(setup.dbPath, "session", "legacy-root", null, FAMILY_BASE + 4000, {
+      title: "legacy", cost: 100, tokensInput: 1000, tokensOutput: 1000,
+    })
+    // v2 is newer: root + child only, with larger values.
+    insertFamilySession(setup.dbPath, "session_v2", "root", null, FAMILY_BASE + 10_000, {
+      title: "root", cost: 9, tokensInput: 900, tokensOutput: 450,
+    })
+    insertFamilySession(setup.dbPath, "session_v2", "child", "root", FAMILY_BASE + 11_000, {
+      title: "child", cost: 18, tokensInput: 1800, tokensOutput: 900,
+    })
+
+    const sessions = expectSessions(queryTopSessions(setup.dbPath, FAMILY_BASE, FAMILY_BASE + 2 * FAMILY_DAY, "cost"))
+    expect(sessions.map((s) => s.id)).toEqual(["root"])
+    expect(sessions[0].cost).toBeCloseTo(27, 6) // 9 + 18, not 30 (v1 excluded)
+    expect(sessions[0].tokens).toBe(4050)
+    expect(sessions[0].subagentCount).toBe(1)
+  })
+
+  it("returns an empty leaderboard when no session tables exist", () => {
+    setup = setupCustomDb([`CREATE TABLE unrelated (id INTEGER)`])
+    expect(expectSessions(queryTopSessions(setup.dbPath, 0, FAMILY_DAY, "cost"))).toEqual([])
+  })
+})
+
+// ─── Introspection cache ─────────────────────────────────────────────────────
+//
+// `db.ts` memoises schema/columns/MAX(time_created) per open Database handle in a
+// WeakMap. These tests pin that contract behaviourally: a handle keeps its first
+// observation even after the file changes, while separate handles are independent.
+
+describe("introspection cache", () => {
+  let setup: TestDb
+
+  afterEach(() => {
+    setup?.cleanup()
+  })
+
+  it("memoises detectUsageSchema for a handle (same object, later tables unseen)", () => {
+    setup = setupFamilyV1Db()
+    const db = new Database(setup.dbPath)
+    try {
+      const first = detectUsageSchema(db)
+      expect(first.kind).toBe("v1")
+
+      // Add the v2 tables *after* the first detection on the same handle.
+      db.run(`CREATE TABLE session_message (type TEXT, time_created INTEGER, session_id TEXT, data TEXT)`)
+      db.run(`CREATE TABLE session_v2 ${SESSION_TABLE_SQL}`)
+
+      const second = detectUsageSchema(db)
+      expect(second).toBe(first) // memoised object identity
+      expect(second.kind).toBe("v1")
+    } finally {
+      db.close()
+    }
+  })
+
+  it("memoises table columns per handle (a cache column added later stays invisible)", () => {
+    setup = setupCustomDb([
+      `CREATE TABLE session (
+        id TEXT, parent_id TEXT, time_created INTEGER, title TEXT,
+        cost REAL, tokens_input INTEGER, tokens_output INTEGER
+      )`,
+      `CREATE TABLE message (time_created INTEGER, session_id TEXT, data TEXT)`,
+    ])
+    const db = new Database(setup.dbPath)
+    try {
+      db.run(
+        `INSERT INTO session (id, parent_id, time_created, title, cost, tokens_input, tokens_output)
+         VALUES ('r', NULL, ?, 'r', 1, 10, 20)`,
+        [FAMILY_BASE],
+      )
+      const first = queryFamilyTotals(db, "r") as FamilyTotals
+      expect(first.tokensCacheRead).toBe(0)
+      expect(first.tokens).toBe(30)
+
+      // The cached column set predates this ALTER, so the query SQL is unchanged.
+      db.run(`ALTER TABLE session ADD COLUMN tokens_cache_read INTEGER DEFAULT 0`)
+      db.run(`UPDATE session SET tokens_cache_read = 500 WHERE id = 'r'`)
+
+      const second = queryFamilyTotals(db, "r") as FamilyTotals
+      expect(second.tokensCacheRead).toBe(0)
+      expect(second.tokens).toBe(30)
+    } finally {
+      db.close()
+    }
+  })
+
+  it("keeps independent caches for separate handles", () => {
+    setup = setupFamilyV1Db()
+    insertFamilySession(setup.dbPath, "session", "root", null, FAMILY_BASE, { cost: 1 })
+
+    const dbA = new Database(setup.dbPath)
+    const dbB = new Database(setup.dbPath)
+    try {
+      const firstA = detectUsageSchema(dbA)
+      expect(firstA.kind).toBe("v1")
+
+      dbB.run(`CREATE TABLE session_message (type TEXT, time_created INTEGER, session_id TEXT, data TEXT)`)
+      dbB.run(`CREATE TABLE session_v2 ${SESSION_TABLE_SQL}`)
+
+      expect(detectUsageSchema(dbB).kind).toBe("hybrid")
+      // dbA's cached observation is untouched by dbB's schema change.
+      expect(detectUsageSchema(dbA)).toBe(firstA)
+      expect(detectUsageSchema(dbA).kind).toBe("v1")
+    } finally {
+      dbA.close()
+      dbB.close()
+    }
+  })
+
+  it("memoises MAX(time_created): a newer v2 session added later does not flip the primary", () => {
+    setup = setupFamilyHybridDb()
+    insertFamilySession(setup.dbPath, "session", "v1-root", null, FAMILY_BASE, {
+      title: "v1", cost: 1, tokensInput: 10, tokensOutput: 10,
+    })
+
+    const db = new Database(setup.dbPath)
+    try {
+      const first = queryTopSessions(db, FAMILY_BASE, FAMILY_BASE + 100_000, "cost")
+      if ("error" in first) throw new Error(first.error)
+      expect(first.sessions.map((s) => s.id)).toEqual(["v1-root"])
+
+      // A newer v2 session appears after the handle cached its MAX(time_created).
+      insertFamilySession(setup.dbPath, "session_v2", "v2-root", null, FAMILY_BASE + 50_000, {
+        title: "v2", cost: 9, tokensInput: 90, tokensOutput: 90,
+      })
+
+      const second = queryTopSessions(db, FAMILY_BASE, FAMILY_BASE + 100_000, "cost")
+      if ("error" in second) throw new Error(second.error)
+      // Cached ordering keeps v1 primary; without the cache this would be v2-root.
+      expect(second.sessions.map((s) => s.id)).toEqual(["v1-root"])
+    } finally {
+      db.close()
+    }
   })
 })

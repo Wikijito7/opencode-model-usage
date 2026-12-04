@@ -280,6 +280,38 @@ describe("analyzeSessionMessages", () => {
     expect(synCat).toBeUndefined()
   })
 
+  it("counts a synthetic part paired with the adapter's empty non-synthetic companion", () => {
+    // `v2/message-adapter` maps standalone `synthetic`/`system`/`skill`
+    // messages (and bare agent/skill attachments) to a synthetic part PLUS one
+    // empty non-synthetic text part. That keeps the joined USER text empty (no
+    // USER entry) while avoiding the all-synthetic skip above, so host-injected
+    // content still lands in SYNTHETICS.
+    const syntheticText = "Shell command completed"
+    const userMsg = {
+      info: { role: "user" as const },
+      parts: [
+        { type: "text" as const, text: syntheticText, synthetic: true },
+        { type: "text" as const, text: "" },
+      ],
+    }
+    const assistantMsg = makeAssistantMessage({ input: 50 }, "done")
+
+    const result = analyzeSessionMessages(
+      [userMsg, assistantMsg],
+      "test-session-paired-synth",
+      null,
+      null,
+    )
+
+    // The companion is non-synthetic but empty: no USER bucket is created.
+    expect(result.categories.find((c) => c.name === "USER")).toBeUndefined()
+
+    const synCat = result.categories.find((c) => c.name === "SYNTHETICS")
+    expect(synCat).toBeDefined()
+    expect(synCat!.totalTokens).toBe(estimateTokens(syntheticText))
+    expect(result.syntheticTokens).toBe(estimateTokens(syntheticText))
+  })
+
   // ─── 6. Visor gate fix (server source + 2+ fragments → 2+ entries) ─────
   it("produces 2+ system entries when server source has 2+ fragments", () => {
     const userMsg = makeUserMessage("Hello, how are you?")

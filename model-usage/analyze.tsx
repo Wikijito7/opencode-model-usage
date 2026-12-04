@@ -82,9 +82,9 @@ export function openAnalyze(api: TuiPluginApi, host: WlibHost, sessionID: string
   const [syntheticTokens, setSyntheticTokens] = createSignal<number>(0)
   const [showHelp, setShowHelp] = createSignal(false)
 
-  let pollInterval: any = null
+  let pollInterval: ReturnType<typeof setInterval> | null = null
   let cleanupKeyLayer: (() => void) | null = null
-  let copiedTimeout: any = null
+  let copiedTimeout: ReturnType<typeof setTimeout> | null = null
   const scroll = makeScrollState(createSignal)
   const loadGuard = createLoadGuard()
 

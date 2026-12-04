@@ -198,6 +198,15 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
 
       const modelCache = new Map<string, UsageData>()
       const buildingMonths = new Set<number>()
+      const prefetching = new Set<string>()
+
+      // One-at-a-time backfill queue: the null-count months must not all scan
+      // the DB in the same tick (each build is a raw-row read + a session
+      // scan). The queue drains sequentially across ticks.
+      const backfillQueue: CachePeriod[] = []
+      const backfillQueued = new Set<number>()
+      let backfillRunning = false
+      let backfillTimer: ReturnType<typeof setTimeout> | null = null
 
       function computeAndSetDiff(startMs: number, currentTotal: number) {
         const prev = findPreviousPeriodTotal(startMs, granularity(), getMonthCache)
@@ -222,15 +231,31 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         return null
       }
 
-      function buildAndCacheMonth(monthStart: number, monthEnd: number): boolean {
-        if (!db) return false
+      /**
+       * Build one month from a SINGLE raw-row read plus one session scan.
+       *
+       * Returns the month's aggregated `UsageData` so a month view can reuse
+       * the same rows for its model totals instead of issuing a separate
+       * `queryUsage` scan over the identical window.
+       */
+      function buildMonthData(monthStart: number, monthEnd: number): UsageData | null {
+        if (!db) return null
         const rowsResult = fetchRawRows(db, monthStart, monthEnd)
-        if ("error" in rowsResult) return false
+        if ("error" in rowsResult) return null
         const sessResult = fetchRootSessionTimestamps(db, monthStart, monthEnd)
         const sessionTimes = "error" in sessResult ? [] : sessResult
         const period = buildHierarchy(rowsResult, sessionTimes, monthStart, monthEnd)
         updateMonthCache(period)
-        return true
+        return {
+          models: period.models ?? [],
+          totalInput: period.inputTokens,
+          totalOutput: period.outputTokens,
+          totalCost: period.totalCost,
+        }
+      }
+
+      function buildAndCacheMonth(monthStart: number, monthEnd: number): boolean {
+        return buildMonthData(monthStart, monthEnd) !== null
       }
 
       function scheduleHierarchyBuild(startMs: number, endMs: number, gran: Granularity) {
@@ -255,28 +280,86 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         }, 0)
       }
 
+      function runNextBackfill() {
+        if (backfillRunning || cleanedUp || !db) return
+        const next = backfillQueue.shift()
+        if (!next) return
+        backfillRunning = true
+        backfillTimer = setTimeout(() => {
+          backfillTimer = null
+          try {
+            if (cleanedUp || !db) return
+            if (buildAndCacheMonth(next.startMs, next.endMs)) {
+              const current = computeWindow()
+              setPeriodStats(resolvePeriodStats(current.startMs, granularity()))
+            }
+          } finally {
+            backfillQueued.delete(next.startMs)
+            backfillRunning = false
+            // Yield between months so the next scan cannot pile onto this tick.
+            runNextBackfill()
+          }
+        }, 0)
+      }
+
       function backfillNullCounts() {
         if (!db) return
+        const nowMs = Date.now()
+        const earliest = getCachedEarliestTs()
         for (const month of findNullCountMonths(getCachedMonths())) {
-          scheduleHierarchyBuild(month.startMs, month.endMs, "month")
+          if (backfillQueued.has(month.startMs)) continue
+          // Future months have no data; months ending before the first usage
+          // row cannot have counts either. Skipping them avoids pointless scans.
+          if (month.startMs > nowMs) continue
+          if (earliest != null && month.endMs <= earliest) continue
+          backfillQueued.add(month.startMs)
+          backfillQueue.push(month)
         }
+        runNextBackfill()
       }
 
       function schedulePrefetch(startMs: number, endMs: number, gran: Granularity) {
         setTimeout(() => {
           if (cleanedUp || !db) return
           const { nextStart, nextEnd, nextKey } = prefetchTarget(startMs, gran)
-          if (!modelCache.has(nextKey)) {
+          if (modelCache.has(nextKey) || prefetching.has(nextKey)) return
+          // A future period has no rows; don't spend a scan on it.
+          if (nextStart > Date.now()) return
+          const earliest = getCachedEarliestTs()
+          if (earliest != null && nextEnd <= earliest) return
+          prefetching.add(nextKey)
+          try {
             const adjResult = queryUsage(db, nextStart, nextEnd)
             if (!("error" in adjResult)) {
               modelCache.set(nextKey, adjResult)
             }
+          } finally {
+            prefetching.delete(nextKey)
           }
         }, PREFETCH_DELAY_MS)
       }
 
       function runQueryPipeline(startMs: number, endMs: number, gran: Granularity, background: boolean = false) {
         if (!db) return
+
+        // Month view: one row scan produces both the model totals and the
+        // cached hierarchy (weeks/days/message+session counts). Previously
+        // `queryUsage` then `fetchRawRows` + `fetchRootSessionTimestamps`
+        // scanned the same month three times.
+        if (gran === "month") {
+          const monthData = buildMonthData(startMs, endMs)
+          if (monthData) {
+            modelCache.set(modelCacheKey(gran, startMs), monthData)
+            setViewState(monthData)
+            setPeriodStats(resolvePeriodStats(startMs, gran))
+            computeAndSetDiff(startMs, monthData.totalInput + monthData.totalOutput)
+            if (!hasLoadedOnce()) setHasLoadedOnce(true)
+            schedulePrefetch(startMs, endMs, gran)
+            return
+          }
+          // Fall through: `queryUsage` surfaces a readable error on failure.
+        }
+
         const usageResult = queryUsage(db, startMs, endMs)
         if ("error" in usageResult) {
           if (!background) {
@@ -701,13 +784,16 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
             // Read-only fallback: never create an index or otherwise mutate /
             // lock OpenCode's database. The v2 path only reads.
             if (!db) return
-            const earliestMs = getEarliestUsageDate(db)
+            // Reuse the cached earliest timestamp when present: the query scans
+            // the assistant rows, so re-running it on every dialog open is pure
+            // waste. Only a cold cache triggers a DB read.
+            const earliestMs = cachedEarliest ?? getEarliestUsageDate(db)
+            if (cachedEarliest == null && earliestMs != null) setCachedEarliestTs(earliestMs)
             if (earliestMs != null) {
               const off = computeMinOffsets(earliestMs, new Date())
               setMinMonthOffset(off.minMonthOffset)
               setMinWeekOffset(off.minWeekOffset)
               setMinDayOffset(off.minDayOffset)
-              setCachedEarliestTs(earliestMs)
             }
             backfillNullCounts()
           }, 0)
@@ -793,6 +879,14 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                       })()}</text>
                       <text fg={muted}>  {"\u2191"} Input:  {fmt(totalInput)} tokens</text>
                       <text fg={muted}>  {"\u2193"} Output: {fmt(totalOutput)} tokens</text>
+                      {totalTokens > 0 && !hasCost && (
+                        // OpenCode v2 stores the endpoint-reported cost and
+                        // treats a reported zero as authoritative, so
+                        // subscription providers (OpenCode Go) record $0 for
+                        // real usage. The plugin does NOT estimate a price;
+                        // flag it so "free" is not misread as "no cost".
+                        <text fg={muted}>  provider reported no cost {"\u2014"} token counts are reliable</text>
+                      )}
                       {(() => {
                         const state = resolveProjection(totalCost, granularity() === "month" && monthOffset() === 0, getDayOfMonth(), getDaysInMonth())
                         switch (state.kind) {
@@ -917,6 +1011,12 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         // escape, replacement (e.g. opening /analyze), and clear/close.
         exporterOwner.dispose()
         cleanedUp = true
+        if (backfillTimer) {
+          clearTimeout(backfillTimer)
+          backfillTimer = null
+        }
+        backfillQueue.length = 0
+        backfillQueued.clear()
         if (cleanupKeyLayer) {
           try { cleanupKeyLayer() } catch { /* ignore */ }
           cleanupKeyLayer = null

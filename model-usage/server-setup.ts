@@ -43,18 +43,28 @@
  *   keep working: the sidecar (`readSystemSnapshot`) still wins at analyze time
  *   for the final post-injection system.
  * - Tool-definition snapshots retain their `ToolDefSnapshot` shape and are
- *   rebuilt from the complete effective tool set on every qualifying call. When
- *   that set is empty, any snapshot stored for the session is removed (v2
- *   delivers the whole set per request, so the previous request's tools would
- *   otherwise linger as stale data); the file shape/path/FIFO purge are
- *   unchanged from v1.
+ *   rebuilt from the complete effective tool set on every qualifying call. An
+ *   empty set is **not** treated as authoritative: it keeps the last known set
+ *   (matching v1 accumulate semantics) so a no-tool request (compaction,
+ *   generate, an MCP-less turn) cannot erase the session's definitions. Callers
+ *   that genuinely need to clear a session pass `{ clearOnEmpty: true }`.
+ *
+ * ## Memory + disk hygiene
+ *
+ * The in-memory write-through caches are the same objects that get persisted:
+ * eviction mutates them **in place** (never reassigns the caller's object) so a
+ * long-lived server process cannot grow without bound. A recency map gives LRU
+ * eviction keyed by last activity; `ts` is the fallback for entries loaded from
+ * disk. Disk writes are debounced and merged with foreign writes: both
+ * generations share this plugin directory, so the v1 plugin may add entries
+ * between our load and our persist, and a whole-map overwrite would drop them.
  *
  * No TUI/JSX imports — this module is server-only.
  */
 
 import type { Plugin } from "@opencode/plugin"
 import { homedir } from "node:os"
-import { mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, existsSync, readFileSync, writeFileSync, statSync } from "node:fs"
 import { estimateTokens } from "./helpers/tokens"
 import { log } from "./helpers/debug"
 import { splitSystemFragments } from "./helpers/fragments"
@@ -73,9 +83,23 @@ const PURGE_COUNT = 100
 const DRIFT_THRESHOLD = 32
 // Refresh a timestamp at most this often when nothing material changed.
 const TIMESTAMP_REFRESH_MS = 5 * 60 * 1000
+// Both OpenCode generations watch this plugin directory and re-reconcile the
+// whole plugin on every source/data file change. Coalesce a burst of writes
+// (system + tool defs from one request, overlapping subagent calls) into one
+// write per file so the watcher is not thrashed. Paths stay unchanged because
+// `/analyze` and the persona-injector contract read these exact files.
+const WRITE_DEBOUNCE_MS = 500
 
 // Serialized writes to prevent race conditions from concurrent API calls.
 let writeQueue: Promise<void> = Promise.resolve()
+let tokensWriteTimer: ReturnType<typeof setTimeout> | null = null
+let toolDefsWriteTimer: ReturnType<typeof setTimeout> | null = null
+
+// Stamp (`mtimeMs:size`) of the file contents this process last read or wrote.
+// A changed stamp means another writer (the v1 plugin shares this directory)
+// touched the file; its new entries are merged before our next persist.
+let tokensStamp: string | null = null
+let toolDefsStamp: string | null = null
 
 // In-memory cache of tool-def snapshots (disk is source of truth), so a chatty
 // session does not re-read the file on every context call.
@@ -85,56 +109,159 @@ function ensureDir() {
   try { mkdirSync(TOKENS_DIR, { recursive: true }) } catch { /* ignore */ }
 }
 
-function loadTokens(): Record<string, SystemSnapshot> {
-  ensureDir()
+/** Cheap content stamp used to detect writes by another process. */
+function fileStamp(file: string): string | null {
   try {
-    if (existsSync(TOKENS_FILE)) {
-      return JSON.parse(readFileSync(TOKENS_FILE, "utf-8"))
-    }
-  } catch { /* ignore */ }
-  return {}
+    const st = statSync(file)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return null
+  }
 }
 
-function saveTokens(data: Record<string, SystemSnapshot>): Promise<void> {
-  const entries = Object.entries(data)
-  if (entries.length > MAX_ENTRIES) {
-    const sorted = entries.sort((a, b) => a[1].ts - b[1].ts)
-    data = Object.fromEntries(sorted.slice(PURGE_COUNT))
+function readJsonRecord<T>(file: string): Record<string, T> | null {
+  try {
+    if (!existsSync(file)) return null
+    const parsed = JSON.parse(readFileSync(file, "utf-8"))
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, T>
+    }
+  } catch { /* ignore — missing or malformed */ }
+  return null
+}
+
+function serialize(value: unknown): string | null {
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return null
   }
-  writeQueue = writeQueue.then(() => {
-    ensureDir()
-    try {
-      writeFileSync(TOKENS_FILE, JSON.stringify(data))
-    } catch { /* ignore */ }
+}
+
+/**
+ * Fold entries written by another process into our write-through cache.
+ *
+ * Only keys we do not have, or whose disk `ts` is newer, are taken; local
+ * edits win otherwise. Returns the stamp observed (or the previous one when the
+ * file is absent/unchanged). This keeps a whole-map persist from erasing a
+ * concurrently written session snapshot.
+ */
+function mergeExternalEntries<T extends { ts?: number }>(
+  file: string,
+  data: Record<string, T>,
+  knownStamp: string | null,
+): string | null {
+  const current = fileStamp(file)
+  if (current === null || current === knownStamp) return knownStamp
+  const disk = readJsonRecord<T>(file)
+  if (disk) {
+    for (const [key, value] of Object.entries(disk)) {
+      const local = data[key]
+      if (local === undefined || (typeof value?.ts === "number" && value.ts > (local.ts ?? 0))) {
+        data[key] = value
+      }
+    }
+  }
+  return current
+}
+
+/**
+ * Evict the least-recently-used entries **in place**.
+ *
+ * Never reassigns the caller's object: the caller holds this exact reference as
+ * its write-through cache, so a reassignment would leave the old (unbounded)
+ * map alive. Recency comes from the caller's touch map; entries missing from it
+ * (e.g. loaded from disk) fall back to their own `ts`.
+ */
+function evictInPlace<T extends { ts: number }>(
+  data: Record<string, T>,
+  recency: Map<string, number>,
+  limit: number,
+  purge: number,
+): boolean {
+  const size = Object.keys(data).length
+  if (size <= limit) return false
+
+  const remove = Math.min(purge, size)
+  const ordered = Object.keys(data).sort((a, b) => {
+    const ra = recency.get(a) ?? data[a].ts
+    const rb = recency.get(b) ?? data[b].ts
+    return ra - rb
   })
-  return writeQueue
+  let removed = 0
+  for (const key of ordered) {
+    if (removed >= remove) break
+    delete data[key]
+    recency.delete(key)
+    removed++
+  }
+  return removed > 0
+}
+
+/** Mark a key as recently used (delete+set moves it to the end of the Map). */
+function touch(recency: Map<string, number>, key: string, now = Date.now()) {
+  recency.delete(key)
+  recency.set(key, now)
+}
+
+function loadTokens(): Record<string, SystemSnapshot> {
+  ensureDir()
+  tokensStamp = fileStamp(TOKENS_FILE)
+  return readJsonRecord<SystemSnapshot>(TOKENS_FILE) ?? {}
+}
+
+function saveTokens(
+  data: Record<string, SystemSnapshot>,
+  recency: Map<string, number>,
+): void {
+  // Debounced: coalesce a burst into one write. The latest cache state is
+  // serialized at flush time, so mid-burst mutations are not lost.
+  if (tokensWriteTimer !== null) return
+  tokensWriteTimer = setTimeout(() => {
+    tokensWriteTimer = null
+    tokensStamp = mergeExternalEntries(TOKENS_FILE, data, tokensStamp)
+    evictInPlace(data, recency, MAX_ENTRIES, PURGE_COUNT)
+    const payload = serialize(data)
+    if (payload === null) return
+    writeQueue = writeQueue.then(() => {
+      ensureDir()
+      try {
+        writeFileSync(TOKENS_FILE, payload)
+        tokensStamp = fileStamp(TOKENS_FILE)
+      } catch { /* ignore */ }
+    })
+  }, WRITE_DEBOUNCE_MS)
 }
 
 function loadToolDefs(): Record<string, ToolDefSnapshot> {
   ensureDir()
-  try {
-    if (existsSync(TOOL_DEFS_FILE)) {
-      const data = JSON.parse(readFileSync(TOOL_DEFS_FILE, "utf-8"))
-      log("loadToolDefs: loaded", Object.keys(data).length, "sessions from tool-defs.json")
-      return data
-    }
-  } catch { /* ignore */ }
-  return {}
+  toolDefsStamp = fileStamp(TOOL_DEFS_FILE)
+  const data = readJsonRecord<ToolDefSnapshot>(TOOL_DEFS_FILE) ?? {}
+  log("loadToolDefs: loaded", Object.keys(data).length, "sessions from tool-defs.json")
+  return data
 }
 
-function saveToolDefs(data: Record<string, ToolDefSnapshot>): Promise<void> {
-  const entries = Object.entries(data)
-  if (entries.length > MAX_ENTRIES) {
-    const sorted = entries.sort((a, b) => a[1].ts - b[1].ts)
-    data = Object.fromEntries(sorted.slice(PURGE_COUNT))
-  }
-  writeQueue = writeQueue.then(() => {
-    ensureDir()
-    try {
-      writeFileSync(TOOL_DEFS_FILE, JSON.stringify(data))
-    } catch { /* ignore */ }
-  })
-  return writeQueue
+function saveToolDefs(
+  data: Record<string, ToolDefSnapshot>,
+  recency: Map<string, number>,
+): void {
+  if (toolDefsWriteTimer !== null) return
+  toolDefsWriteTimer = setTimeout(() => {
+    toolDefsWriteTimer = null
+    // Reload/merge first: the v1 plugin may have written new sessions since
+    // our last load, and a whole-map persist must not clobber them.
+    toolDefsStamp = mergeExternalEntries(TOOL_DEFS_FILE, data, toolDefsStamp)
+    evictInPlace(data, recency, MAX_ENTRIES, PURGE_COUNT)
+    const payload = serialize(data)
+    if (payload === null) return
+    writeQueue = writeQueue.then(() => {
+      ensureDir()
+      try {
+        writeFileSync(TOOL_DEFS_FILE, payload)
+        toolDefsStamp = fileStamp(TOOL_DEFS_FILE)
+      } catch { /* ignore */ }
+    })
+  }, WRITE_DEBOUNCE_MS)
 }
 
 /**
@@ -187,18 +314,21 @@ export function buildToolDefSnapshot(tools: Record<string, ToolDefLike> | undefi
  *
  * - A non-empty set replaces the session's snapshot; a write is only reported
  *   when the reconstructed `rawText` or summed total actually changed.
- * - An empty set (`{}` or `undefined`) means this request sent no tools, so any
- *   snapshot previously stored for the session is stale and is removed. This
- *   keeps `/analyze` from reporting tool definitions the model did not receive.
+ * - An empty set (`{}` or `undefined`) is **not** authoritative: it keeps the
+ *   last known set, matching v1 accumulate semantics. A no-tool request
+ *   (compaction, generate, a turn where every tool was filtered out) must not
+ *   erase definitions the session did receive. Pass `{ clearOnEmpty: true }`
+ *   only when the caller genuinely knows the session now has no tools (e.g. an
+ *   explicit reset).
  *
  * Persistence semantics stay v1-compatible: the same `ToolDefSnapshot` shape,
- * file path and FIFO purge are used; only the "no tools" case clears the entry
- * instead of leaving the previous request's definitions behind.
+ * file path and FIFO purge are used.
  */
 export function applyToolDefSnapshot(
   store: Record<string, ToolDefSnapshot>,
   sessionID: string,
   tools: Record<string, ToolDefLike> | undefined,
+  opts?: { clearOnEmpty?: boolean },
 ): boolean {
   const snapshot = buildToolDefSnapshot(tools)
   const prev = store[sessionID]
@@ -211,8 +341,8 @@ export function applyToolDefSnapshot(
     return false
   }
 
-  // Complete effective set is empty → drop a stale snapshot if one exists.
-  if (prev) {
+  // Complete effective set is empty → retain the last known set by default.
+  if (opts?.clearOnEmpty && prev) {
     delete store[sessionID]
     return true
   }
@@ -270,8 +400,13 @@ export function mergeSystemSnapshot(
  */
 export async function setup(ctx: Plugin.Context): Promise<void> {
   // Load the persisted system snapshots once; the map is the write-through
-  // cache and disk remains the source of truth.
+  // cache and disk remains the source of truth. Recency seeds LRU eviction in
+  // place (no unbounded growth, no caller-object reassignment).
   const cache: Record<string, SystemSnapshot> = loadTokens()
+  const tokensRecency = new Map<string, number>()
+  for (const [id, snap] of Object.entries(cache)) tokensRecency.set(id, snap.ts)
+
+  let toolDefsRecency = new Map<string, number>()
 
   await ctx.session.hook("context", async (event) => {
     const sessionID = event.sessionID
@@ -287,19 +422,34 @@ export async function setup(ctx: Plugin.Context): Promise<void> {
 
     const now = Date.now()
     const changed = mergeSystemSnapshot(cache, sessionID, allText, now)
-    if (changed) await saveTokens(cache)
+    touch(tokensRecency, sessionID, now)
+    if (changed) {
+      // Fire-and-forget: the write is debounced and serialized internally, so
+      // the context hook never waits on disk I/O.
+      saveTokens(cache, tokensRecency)
+    } else if (evictInPlace(cache, tokensRecency, MAX_ENTRIES, PURGE_COUNT)) {
+      // Nothing to persist for this request, but the cache shrank: persist it.
+      saveTokens(cache, tokensRecency)
+    }
 
     // Tool definitions: v2 delivers the complete effective set for this
     // request, so replace (not accumulate) the session's snapshot. An empty
-    // set clears any stale snapshot rather than leaving the previous
-    // request's definitions behind. Only persist on an actual change.
-    if (toolDefsCache === null) toolDefsCache = loadToolDefs()
+    // set retains the last known definitions (v1 semantics); only an explicit
+    // clear removes them. Only persist on an actual change.
+    if (toolDefsCache === null) {
+      toolDefsCache = loadToolDefs()
+      toolDefsRecency = new Map<string, number>()
+      for (const [id, snap] of Object.entries(toolDefsCache)) toolDefsRecency.set(id, snap.ts)
+    }
     const defsChanged = applyToolDefSnapshot(toolDefsCache, sessionID, event.tools)
+    touch(toolDefsRecency, sessionID, now)
     if (defsChanged) {
-      await saveToolDefs(toolDefsCache)
+      saveToolDefs(toolDefsCache, toolDefsRecency)
       log("model-usage-server(v2): tool defs updated for", sessionID,
         "tools:", Object.keys(event.tools ?? {}).length,
         "stored sessions:", Object.keys(toolDefsCache).length)
+    } else if (evictInPlace(toolDefsCache, toolDefsRecency, MAX_ENTRIES, PURGE_COUNT)) {
+      saveToolDefs(toolDefsCache, toolDefsRecency)
     }
   })
 }

@@ -56,6 +56,8 @@ export interface ModelLike {
   modelID?: string
   id?: string
   cost?: ReadonlyArray<{
+    /** Context-tier marker. An entry without a tier is the model's base price. */
+    tier?: { type: string; size: number }
     input: number
     output: number
     cache?: { read?: number; write?: number }
@@ -90,14 +92,21 @@ export const EMPTY_SIDEBAR_TOTALS: SidebarTotals = {
 
 /**
  * Flatten v2 model definitions into a price lookup keyed by provider+model id.
- * Uses the first cost tier (mirrors the v1 sidebar, which read `model.cost`).
+ *
+ * The v2 catalog describes a model's price as an array of cost tiers. The
+ * untiered entry (`tier` absent) is the model's base price and must win over a
+ * context-tier entry: `cost[0]` is not guaranteed to be the base price (a
+ * context tier may be listed first). Fall back to `cost[0]` for catalogs that
+ * only publish tiered entries.
  */
 export function toPricing(models: readonly ModelLike[] | undefined): PricingEntry[] {
   const out: PricingEntry[] = []
   for (const m of models ?? []) {
     const modelID = m.modelID ?? m.id
     if (!modelID) continue
-    const tier = m.cost?.[0]
+    const costs = m.cost
+    if (!costs || costs.length === 0) continue
+    const tier = costs.find((c) => c.tier === undefined) ?? costs[0]
     if (!tier) continue
     out.push({
       providerID: m.providerID,
@@ -111,6 +120,36 @@ export function toPricing(models: readonly ModelLike[] | undefined): PricingEntr
 }
 
 /**
+ * Indexed price lookup. Building this once per pricing snapshot removes the
+ * per-message linear `find` from the totals loop, which runs over every
+ * assistant message in a session family.
+ */
+export interface PricingLookup {
+  /** provider-id + model-id → entry (exact match, first wins). */
+  readonly exact: ReadonlyMap<string, PricingEntry>
+  /** model-id → first entry (provider-agnostic fallback). */
+  readonly byModel: ReadonlyMap<string, PricingEntry>
+}
+
+function pricingKey(providerID: string, modelID: string): string {
+  // NUL cannot appear in a provider/model id, so the key cannot collide.
+  return `${providerID}\u0000${modelID}`
+}
+
+export function buildPricingLookup(pricing: readonly PricingEntry[]): PricingLookup {
+  const exact = new Map<string, PricingEntry>()
+  const byModel = new Map<string, PricingEntry>()
+  for (const entry of pricing) {
+    if (!byModel.has(entry.modelID)) byModel.set(entry.modelID, entry)
+    if (entry.providerID !== undefined) {
+      const key = pricingKey(entry.providerID, entry.modelID)
+      if (!exact.has(key)) exact.set(key, entry)
+    }
+  }
+  return { exact, byModel }
+}
+
+/**
  * Resolve a pricing entry for a model.
  *
  * Identity is provider **plus** model id where the data supports it: two
@@ -119,30 +158,30 @@ export function toPricing(models: readonly ModelLike[] | undefined): PricingEntr
  * exact match exists, fall back to the previous model-id-only lookup so
  * existing behaviour is preserved.
  */
-function findPricing(
-  pricing: readonly PricingEntry[],
+function findPricingInLookup(
+  lookup: PricingLookup,
   modelID: string | undefined,
   providerID: string | undefined,
 ): PricingEntry | undefined {
   if (!modelID) return undefined
   if (providerID !== undefined) {
-    const exact = pricing.find((p) => p.modelID === modelID && p.providerID === providerID)
+    const exact = lookup.exact.get(pricingKey(providerID, modelID))
     if (exact) return exact
   }
-  return pricing.find((p) => p.modelID === modelID)
+  return lookup.byModel.get(modelID)
 }
 
 /** Price-weighted input/output split; token-proportional when unpriced. */
-export function splitAssistantCost(
+function splitAssistantCostWithLookup(
   deltaInput: number,
   deltaCacheRead: number,
   deltaOutput: number,
   deltaCost: number,
   modelID: string | undefined,
-  pricing: readonly PricingEntry[],
+  lookup: PricingLookup,
   providerID?: string,
 ): { inputCost: number; outputCost: number } {
-  const entry = findPricing(pricing, modelID, providerID)
+  const entry = findPricingInLookup(lookup, modelID, providerID)
   const inputPrice = entry?.input ?? 0
   const outputPrice = entry?.output ?? 0
   const cacheReadPrice = entry?.cacheRead ?? 0
@@ -171,11 +210,39 @@ export function splitAssistantCost(
   }
 }
 
+/**
+ * Price-weighted input/output split; token-proportional when unpriced.
+ *
+ * Kept as the array-taking public entry point for callers that have not built
+ * a `PricingLookup`. The sidebar's hot path uses `buildPricingLookup` once and
+ * `computeV2SidebarTotals` so this is not rebuilt per message.
+ */
+export function splitAssistantCost(
+  deltaInput: number,
+  deltaCacheRead: number,
+  deltaOutput: number,
+  deltaCost: number,
+  modelID: string | undefined,
+  pricing: readonly PricingEntry[],
+  providerID?: string,
+): { inputCost: number; outputCost: number } {
+  return splitAssistantCostWithLookup(
+    deltaInput,
+    deltaCacheRead,
+    deltaOutput,
+    deltaCost,
+    modelID,
+    buildPricingLookup(pricing),
+    providerID,
+  )
+}
+
 /** Aggregate one session's assistant telemetry into sidebar totals. */
 export function computeSidebarTotals(
   messages: readonly LegacyMessage[],
   pricing: readonly PricingEntry[],
 ): SidebarTotals {
+  const lookup = buildPricingLookup(pricing)
   let peakInputTokens = 0
   let outputTokens = 0
   let cacheRead = 0
@@ -201,7 +268,87 @@ export function computeSidebarTotals(
     nonCachedInput += input
 
     if (cost > 0) {
-      const split = splitAssistantCost(input, read, out, cost, info.modelID, pricing, info.providerID)
+      const split = splitAssistantCostWithLookup(input, read, out, cost, info.modelID, lookup, info.providerID)
+      inputCost += split.inputCost
+      outputCost += split.outputCost
+    }
+  }
+
+  return { peakInputTokens, outputTokens, cacheRead, nonCachedInput, inputCost, outputCost }
+}
+
+/**
+ * Minimal structural view of a v2 assistant message: only the telemetry the
+ * sidebar totals need. Deliberately excludes `content` so a 20-message window
+ * full of tool output / base64 attachments is never traversed.
+ */
+export interface V2TelemetryMessage {
+  readonly type?: string
+  readonly tokens?: {
+    readonly input?: number
+    readonly output?: number
+    readonly reasoning?: number
+    readonly cache?: { readonly read?: number; readonly write?: number }
+  }
+  readonly cost?: number
+  readonly model?: { readonly id?: string; readonly providerID?: string }
+}
+
+/**
+ * Aggregate v2 messages directly, without mapping them through
+ * `toLegacyMessages`.
+ *
+ * The v1-shaped adapter maps every text/reasoning/tool `content` entry and every
+ * user file (including base64 payloads). That work is irrelevant to totals, so
+ * doing it per streaming update over the whole family was quadratic. This loop
+ * reads only assistant token/cost numbers.
+ *
+ * Pricing is a prebuilt `PricingLookup` so model resolution is O(1) per message.
+ *
+ * The `readonly PricingEntry[]` overload is deprecated: it rebuilds the lookup
+ * on every call (`buildPricingLookup`). New callers must pass a `PricingLookup`;
+ * the array form only remains for legacy call sites.
+ */
+export function computeV2SidebarTotals(
+  messages: readonly unknown[],
+  pricing: readonly PricingEntry[] | PricingLookup,
+): SidebarTotals {
+  const lookup = "exact" in pricing ? pricing : buildPricingLookup(pricing)
+  let peakInputTokens = 0
+  let outputTokens = 0
+  let cacheRead = 0
+  let nonCachedInput = 0
+  let inputCost = 0
+  let outputCost = 0
+
+  for (const raw of messages) {
+    if (!raw || typeof raw !== "object") continue
+    const msg = raw as V2TelemetryMessage
+    if (msg.type !== "assistant") continue
+    const tokens = msg.tokens
+    if (!tokens) continue
+    const input = tokens.input ?? 0
+    const read = tokens.cache?.read ?? 0
+    const out = tokens.output ?? 0
+    const cost = msg.cost ?? 0
+
+    const contextSize = input + read
+    if (contextSize > peakInputTokens) peakInputTokens = contextSize
+
+    outputTokens += out
+    cacheRead += read
+    nonCachedInput += input
+
+    if (cost > 0) {
+      const split = splitAssistantCostWithLookup(
+        input,
+        read,
+        out,
+        cost,
+        msg.model?.id,
+        lookup,
+        msg.model?.providerID,
+      )
       inputCost += split.inputCost
       outputCost += split.outputCost
     }

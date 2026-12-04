@@ -40,6 +40,101 @@ import { buildAnalyzeExport, buildAnalyzeExportData, ANALYZE_EXPORT_FORMATS } fr
 import { PLUGIN_NAME, PLUGIN_VERSION } from "../version"
 import { toLegacyMessages } from "./message-adapter"
 
+/**
+ * Namespaced v2 command id. Every v2 plugin command lives under the
+ * `model-usage.*` namespace: the v2 keymap dedupes by id with the built-in
+ * registration winning, so an un-namespaced id can silently bind to a host
+ * command (see `v2/commands.ts` and docs §13.9). The slash name stays `analyze`.
+ */
+export const ANALYZE_COMMAND_ID = "model-usage.analyze.show"
+
+/** Structural subset of a v2 session message used for change detection. */
+interface RawMessageShape {
+  readonly id?: string
+  readonly type?: string
+  readonly text?: string
+  readonly description?: string
+  readonly status?: string
+  readonly tokens?: {
+    readonly input?: number
+    readonly output?: number
+    readonly reasoning?: number
+    readonly cache?: { readonly read?: number; readonly write?: number }
+  }
+  readonly cost?: number
+  readonly model?: { readonly id?: string; readonly providerID?: string }
+  readonly files?: readonly unknown[]
+  readonly agents?: readonly unknown[]
+  readonly skills?: readonly { readonly text?: string }[]
+  readonly content?: readonly {
+    readonly type?: string
+    readonly text?: string
+    readonly state?: { readonly content?: readonly { readonly text?: string; readonly uri?: string }[] }
+  }[]
+}
+
+/**
+ * Cheap fingerprint of the projected message list.
+ *
+ * The 60s auto-poll re-reads the host's message projection every tick even when
+ * nothing changed. Re-running `toLegacyMessages` + `analyzeSessionMessages`
+ * (and re-reading the system snapshot / SQLite baseline they depend on) over an
+ * unchanged list is pure waste. Lengths and telemetry counters are O(#parts)
+ * and change whenever content is appended or a turn completes; an unchanged
+ * fingerprint means the analysis inputs are unchanged, so the previous result
+ * is reused.
+ */
+function messagesSignature(messages: readonly unknown[]): string {
+  const parts: string[] = [String(messages.length)]
+  for (const item of messages) {
+    if (!item || typeof item !== "object") {
+      parts.push("-")
+      continue
+    }
+    const m = item as RawMessageShape
+    let sig = `${m.id ?? ""}:${m.type ?? ""}`
+    switch (m.type) {
+      case "assistant": {
+        const t = m.tokens
+        let contentCount = 0
+        let visibleLen = 0
+        const content = Array.isArray(m.content) ? m.content : []
+        for (const c of content) {
+          if (!c || typeof c !== "object") continue
+          contentCount++
+          visibleLen += c.text?.length ?? 0
+          const outputs = Array.isArray(c.state?.content) ? c.state.content : []
+          for (const out of outputs) {
+            if (!out || typeof out !== "object") continue
+            visibleLen += (out.text?.length ?? 0) + (out.uri?.length ?? 0)
+          }
+        }
+        sig += `:${t?.input ?? 0},${t?.output ?? 0},${t?.reasoning ?? 0},${t?.cache?.read ?? 0},${t?.cache?.write ?? 0},${m.cost ?? 0}:${contentCount}:${visibleLen}:${m.model?.providerID ?? ""}/${m.model?.id ?? ""}`
+        break
+      }
+      case "user": {
+        let len = m.text?.length ?? 0
+        const skills = Array.isArray(m.skills) ? m.skills : []
+        for (const skill of skills) len += skill?.text?.length ?? 0
+        sig += `:${len}:${m.files?.length ?? 0}:${m.agents?.length ?? 0}:${skills.length}`
+        break
+      }
+      case "synthetic":
+      case "system":
+      case "skill":
+        sig += `:${m.text?.length ?? 0}:${m.description?.length ?? 0}`
+        break
+      case "compaction":
+        sig += `:${m.status ?? ""}`
+        break
+      default:
+        break
+    }
+    parts.push(sig)
+  }
+  return parts.join("|")
+}
+
 export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: string) {
   if (!sessionID) {
     host.dialog.show(() => {
@@ -91,9 +186,17 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
   const [syntheticTokens, setSyntheticTokens] = createSignal<number>(0)
   const [showHelp, setShowHelp] = createSignal(false)
 
-  let pollInterval: any = null
+  let pollInterval: ReturnType<typeof setInterval> | null = null
   let cleanupKeyLayer: (() => void) | null = null
-  let copiedTimeout: any = null
+  let copiedTimeout: ReturnType<typeof setTimeout> | null = null
+  // Per-dialog analysis cache. `null` means "never analyzed"; an unchanged
+  // fingerprint on the 60s poll reuses the previous result wholesale.
+  let lastSignature: string | null = null
+  // The server debounces its snapshot writes, so a message can be projected
+  // before `system-tokens.json`/`tool-defs.json` land. One settle pass after a
+  // change picks those up without re-reading on every poll.
+  let settleTimeout: ReturnType<typeof setTimeout> | null = null
+  const SNAPSHOT_SETTLE_MS = 1500
   const scroll = makeScrollState(createSignal)
   const loadGuard = createLoadGuard()
 
@@ -180,17 +283,33 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
   ]
 
   // ── Data loader ───────────────────────────────────────────────────
-  function loadAnalysis() {
+  function loadAnalysis(force = false, settle = !force) {
     const gen = loadGuard.invalidate()
     try {
       // v2 data API: reactive, host-projected session messages.
       const rawMessages = context.data.session.message.list(sessionID) ?? []
+      const signature = messagesSignature(rawMessages)
+      const previousSignature = lastSignature
+      // Cache hit: the poll re-projects the same list every tick. Snapshots are
+      // captured once per request, so an unchanged message list means the
+      // snapshot/baseline inputs are unchanged too — skip both the file/SQLite
+      // reads and the full analysis pass.
+      if (!force && lastSignature !== null && signature === lastSignature) {
+        log("analyze: message fingerprint unchanged, reusing cached analysis")
+        setLoading(false)
+        return
+      }
+
       const messages = toLegacyMessages(rawMessages)
       if (!loadGuard.isCurrent(gen)) { log("analyze: stale fetch, discarding"); return }
-      setMessageCount(messages.length)
-      log("=== analyze(v2): loaded", messages.length, "messages for session", sessionID, "===")
+      // Display the raw projected count (includes host notices/markers the
+      // adapter intentionally folds or skips) so the header reflects the real
+      // session, not just token-bearing messages.
+      setMessageCount(rawMessages.length)
+      log("=== analyze(v2): loaded", messages.length, "messages (", rawMessages.length, "raw ) for session", sessionID, "===")
 
       if (messages.length === 0) {
+        lastSignature = signature
         setLoading(false)
         return
       }
@@ -200,6 +319,7 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
       const finalSystemOverride = loadFinalSystemOverride(sessionID)
 
       const data = analyzeSessionMessages(messages, sessionID, serverSnapshot, baselineTokens, finalSystemOverride)
+      lastSignature = signature
 
       setRawSystemText(data.rawSystemText)
       setRawToolDefsText(data.rawToolDefsText)
@@ -217,6 +337,18 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
 
       setLoading(false)
       setTimeout(() => scroll.checkOverflow(), 50)
+
+      // Fresh inputs may still be settling on disk (the server coalesces its
+      // writes). Re-run once shortly after a *changed* list — never on the
+      // first load (nothing is settling) and never from the forced pass itself
+      // (it would loop) — instead of re-reading on every 60s poll.
+      if (settle && previousSignature !== null) {
+        if (settleTimeout) clearTimeout(settleTimeout)
+        settleTimeout = setTimeout(() => {
+          settleTimeout = null
+          loadAnalysis(true, false)
+        }, SNAPSHOT_SETTLE_MS)
+      }
     } catch (err) {
       setErrorMsg(String(err))
       setLoading(false)
@@ -232,13 +364,13 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
     setToolDefsTokens(0)
     setSyntheticTokens(0)
     setLoading(true)
-    loadAnalysis()
+    // Explicit reload bypasses the fingerprint cache and rereads snapshots.
+    loadAnalysis(true, true)
   }
 
   const AUTO_POLL_MS = 60_000
   function backgroundReload() {
     log("analyze: background reload")
-    loadGuard.invalidate()
     loadAnalysis()
   }
 
@@ -394,6 +526,10 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
       if (copiedTimeout) {
         clearTimeout(copiedTimeout)
         copiedTimeout = null
+      }
+      if (settleTimeout) {
+        clearTimeout(settleTimeout)
+        settleTimeout = null
       }
     })
 
@@ -802,7 +938,7 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
 
 export function registerAnalyzeCommand(context: Plugin.Context, host: WlibHost) {
   registerSlashCommand(host, {
-    name: "analyze.show",
+    name: ANALYZE_COMMAND_ID,
     title: "Analyze Session Tokens",
     slashName: "analyze",
     key: { key: "ctrl+shift+a", desc: "Analyze Session Tokens" },

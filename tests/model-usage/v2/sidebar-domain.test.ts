@@ -2,14 +2,18 @@ import { describe, it, expect } from "bun:test"
 import {
   EMPTY_SIDEBAR_TOTALS,
   toPricing,
+  buildPricingLookup,
   splitAssistantCost,
   computeSidebarTotals,
+  computeV2SidebarTotals,
   sumSidebarTotals,
   getUsageThemeColor,
   getProjectionThemeColor,
   type PricingEntry,
+  type PricingLookup,
   type SidebarTotals,
   type UsageStatusColors,
+  type V2TelemetryMessage,
 } from "@model-usage/v2/sidebar-domain"
 import {
   getProjectionColor,
@@ -447,5 +451,263 @@ describe("v2 quota color aliases", () => {
     expect(getUsageThemeColor(90.1, colors)).toBe("R")
     expect(getProjectionThemeColor(100, colors)).toBe("S")
     expect(getProjectionThemeColor(100.1, colors)).toBe("R")
+  })
+})
+
+// ─── toPricing: untiered base-price preference ──────────────────────────────
+
+describe("toPricing base-price preference", () => {
+  it("picks the untiered base price even when a context tier is listed first", () => {
+    const pricing = toPricing([
+      {
+        providerID: "anthropic",
+        modelID: "claude",
+        cost: [
+          { tier: { type: "context", size: 200_000 }, input: 9, output: 90, cache: { read: 9 } },
+          { input: 3, output: 15, cache: { read: 0.3 } },
+        ],
+      },
+    ])
+    expect(pricing).toEqual([
+      { providerID: "anthropic", modelID: "claude", input: 3, output: 15, cacheRead: 0.3 },
+    ])
+  })
+
+  it("picks the untiered entry wherever it appears in the tier list", () => {
+    const pricing = toPricing([
+      {
+        modelID: "m",
+        cost: [
+          { tier: { type: "context", size: 100 }, input: 1, output: 10 },
+          { tier: { type: "context", size: 200 }, input: 2, output: 20 },
+          { input: 5, output: 50, cache: { read: 0.5 } },
+        ],
+      },
+    ])
+    expect(pricing[0]).toMatchObject({ input: 5, output: 50, cacheRead: 0.5 })
+  })
+
+  it("falls back to the first tier when every entry is tiered", () => {
+    const pricing = toPricing([
+      {
+        modelID: "m",
+        cost: [
+          { tier: { type: "context", size: 100 }, input: 1, output: 10 },
+          { tier: { type: "context", size: 200 }, input: 2, output: 20 },
+        ],
+      },
+    ])
+    expect(pricing).toEqual([{ providerID: undefined, modelID: "m", input: 1, output: 10, cacheRead: 0 }])
+  })
+
+  it("defaults a tiered entry's missing cache read to zero", () => {
+    const pricing = toPricing([
+      { modelID: "m", cost: [{ tier: { type: "context", size: 100 }, input: 1, output: 2 }] },
+    ])
+    expect(pricing[0].cacheRead).toBe(0)
+  })
+})
+
+// ─── buildPricingLookup ─────────────────────────────────────────────────────
+
+describe("buildPricingLookup", () => {
+  const pricing: PricingEntry[] = [
+    { providerID: "anthropic", modelID: "claude", input: 3, output: 15, cacheRead: 0.3 },
+    { providerID: "openrouter", modelID: "claude", input: 2, output: 20, cacheRead: 0.2 },
+    { providerID: "anthropic", modelID: "claude", input: 99, output: 99, cacheRead: 9 },
+    { modelID: "solo", input: 1, output: 2, cacheRead: 0 },
+  ]
+
+  it("keys exact entries by provider + model id and keeps the first for a duplicate", () => {
+    const lookup = buildPricingLookup(pricing)
+    expect(lookup.exact.size).toBe(2)
+    const exact = lookup.exact.get("anthropic\u0000claude")
+    expect(exact).toBe(pricing[0])
+    expect(exact?.input).toBe(3)
+  })
+
+  it("keeps the first provider-agnostic entry per model id", () => {
+    const lookup = buildPricingLookup(pricing)
+    expect(lookup.byModel.get("claude")).toBe(pricing[0])
+    expect(lookup.byModel.get("solo")).toBe(pricing[3])
+  })
+
+  it("does not put a providerless entry in the exact index", () => {
+    const lookup = buildPricingLookup(pricing)
+    expect(lookup.exact.has("undefined\u0000solo")).toBe(false)
+    expect([...lookup.exact.values()].some((e) => e.modelID === "solo")).toBe(false)
+  })
+
+  it("returns empty maps for an empty pricing list", () => {
+    const lookup = buildPricingLookup([])
+    expect(lookup.exact.size).toBe(0)
+    expect(lookup.byModel.size).toBe(0)
+  })
+})
+
+// ─── computeV2SidebarTotals ─────────────────────────────────────────────────
+//
+// The v2 hot path aggregates raw projected messages directly. It must never
+// touch `content` / `files` / `text` / `parts` — that is the whole point of the
+// separate adapter-free loop.
+
+function v2Assistant(
+  tokens: { input?: number; output?: number; cache?: { read?: number; write?: number } },
+  cost = 0,
+  model?: { id?: string; providerID?: string },
+): V2TelemetryMessage {
+  return { type: "assistant", tokens, cost, model }
+}
+
+describe("computeV2SidebarTotals", () => {
+  it("returns all zeros for an empty list", () => {
+    expect(computeV2SidebarTotals([], [])).toEqual(EMPTY_SIDEBAR_TOTALS)
+  })
+
+  it("reads only token/cost telemetry and never traverses content or attachments", () => {
+    const message: Record<string, unknown> = {
+      type: "assistant",
+      tokens: { input: 100, output: 20, cache: { read: 50, write: 5 } },
+      cost: 1,
+      model: { id: "m", providerID: "p" },
+    }
+    for (const forbidden of ["content", "files", "text", "parts", "reasoning"]) {
+      Object.defineProperty(message, forbidden, {
+        enumerable: true,
+        get() {
+          throw new Error(`computeV2SidebarTotals traversed ${forbidden}`)
+        },
+      })
+    }
+
+    const totals = computeV2SidebarTotals([message], [])
+    expect(totals.peakInputTokens).toBe(150)
+    expect(totals.outputTokens).toBe(20)
+    expect(totals.cacheRead).toBe(50)
+    expect(totals.nonCachedInput).toBe(100)
+    expect(totals.inputCost + totals.outputCost).toBeCloseTo(1, 10)
+  })
+
+  it("ignores non-assistant, malformed and tokenless entries", () => {
+    const messages = [
+      null,
+      undefined,
+      42,
+      "assistant",
+      [],
+      { type: "user", tokens: { input: 999, output: 999 } },
+      { type: "system", tokens: { input: 999, output: 999 } },
+      { type: "synthetic", tokens: { input: 999, output: 999 } },
+      { type: "skill", tokens: { input: 999, output: 999 } },
+      { type: "compaction", tokens: { input: 999, output: 999 } },
+      { type: "assistant" },
+    ]
+    expect(computeV2SidebarTotals(messages, [])).toEqual(EMPTY_SIDEBAR_TOTALS)
+  })
+
+  it("computes peak input as max(input + cache.read) across calls", () => {
+    const totals = computeV2SidebarTotals(
+      [
+        v2Assistant({ input: 100, output: 50, cache: { read: 900 } }),
+        v2Assistant({ input: 200, output: 80, cache: { read: 300 } }),
+        v2Assistant({ input: 0, output: 5, cache: { read: 0 } }),
+      ],
+      [],
+    )
+    expect(totals.peakInputTokens).toBe(1000)
+    expect(totals.outputTokens).toBe(135)
+    expect(totals.cacheRead).toBe(1200)
+    expect(totals.nonCachedInput).toBe(300)
+  })
+
+  it("defaults missing token sub-fields to zero", () => {
+    const totals = computeV2SidebarTotals([v2Assistant({})], [])
+    expect(totals).toEqual(EMPTY_SIDEBAR_TOTALS)
+  })
+
+  it("splits cost price-weighted per assistant call using the v2 model ref", () => {
+    const pricing: PricingEntry[] = [{ modelID: "m", input: 3, output: 15, cacheRead: 0.3 }]
+    const totals = computeV2SidebarTotals(
+      [v2Assistant({ input: 500_000, output: 200_000, cache: { read: 1_000_000 } }, 10, { id: "m" })],
+      pricing,
+    )
+    expect(totals.inputCost).toBeCloseTo(3.75, 10)
+    expect(totals.outputCost).toBeCloseTo(6.25, 10)
+  })
+
+  it("distinguishes the same model id across providers", () => {
+    const pricing: PricingEntry[] = [
+      { providerID: "anthropic", modelID: "claude", input: 3, output: 15, cacheRead: 0.3 },
+      { providerID: "openrouter", modelID: "claude", input: 2, output: 20, cacheRead: 0.2 },
+    ]
+    const tokens = { input: 500_000, output: 200_000, cache: { read: 1_000_000 } }
+    const totals = computeV2SidebarTotals(
+      [
+        v2Assistant(tokens, 10, { id: "claude", providerID: "anthropic" }),
+        v2Assistant(tokens, 10, { id: "claude", providerID: "openrouter" }),
+      ],
+      pricing,
+    )
+    expect(totals.inputCost).toBeCloseTo(3.75 + (10 * 1.2) / 5.2, 10)
+    expect(totals.outputCost).toBeCloseTo(6.25 + (10 * 4.0) / 5.2, 10)
+  })
+
+  it("falls back to the model-only price when the provider is unknown", () => {
+    const pricing: PricingEntry[] = [
+      { providerID: "anthropic", modelID: "claude", input: 3, output: 15, cacheRead: 0.3 },
+    ]
+    const totals = computeV2SidebarTotals(
+      [v2Assistant({ input: 500_000, output: 200_000, cache: { read: 1_000_000 } }, 10, { id: "claude", providerID: "nope" })],
+      pricing,
+    )
+    expect(totals.inputCost).toBeCloseTo(3.75, 10)
+    expect(totals.outputCost).toBeCloseTo(6.25, 10)
+  })
+
+  it("splits token-proportionally when the message has no model id", () => {
+    const totals = computeV2SidebarTotals(
+      [v2Assistant({ input: 100, output: 100, cache: { read: 100 } }, 9)],
+      [],
+    )
+    // total tokens = 300 → input+read = 200/300 * 9 = 6, output = 100/300 * 9 = 3
+    expect(totals.inputCost).toBeCloseTo(6, 10)
+    expect(totals.outputCost).toBeCloseTo(3, 10)
+  })
+
+  it("does not add cost for a zero-cost call but still counts its tokens", () => {
+    const totals = computeV2SidebarTotals([v2Assistant({ input: 100, output: 50 }, 0, { id: "m" })], [])
+    expect(totals.inputCost).toBe(0)
+    expect(totals.outputCost).toBe(0)
+    expect(totals.outputTokens).toBe(50)
+  })
+
+  it("accepts a prebuilt PricingLookup and a plain array interchangeably", () => {
+    const pricing: PricingEntry[] = [
+      { providerID: "p", modelID: "m", input: 3, output: 15, cacheRead: 0.3 },
+    ]
+    const messages = [v2Assistant({ input: 500_000, output: 200_000, cache: { read: 1_000_000 } }, 10, { id: "m", providerID: "p" })]
+    const lookup: PricingLookup = buildPricingLookup(pricing)
+    expect(computeV2SidebarTotals(messages, lookup)).toEqual(computeV2SidebarTotals(messages, pricing))
+  })
+
+  it("content-only changes do not move totals, token/cost changes do (fingerprint inputs)", () => {
+    const base = { type: "assistant", tokens: { input: 10, output: 20, cache: { read: 30 } }, cost: 1, model: { id: "m" } }
+    const withContentA = { ...base, content: [{ type: "text", text: "a".repeat(10_000) }] }
+    const withContentB = { ...base, content: [{ type: "tool", state: { content: [{ type: "text", text: "b".repeat(50_000) }] } }] }
+
+    expect(computeV2SidebarTotals([withContentA], [])).toEqual(computeV2SidebarTotals([withContentB], []))
+
+    const moreTokens = { ...base, tokens: { input: 999, output: 20, cache: { read: 30 } } }
+    expect(computeV2SidebarTotals([moreTokens], [])).not.toEqual(computeV2SidebarTotals([withContentA], []))
+  })
+
+  it("does not mutate the raw messages or the pricing list", () => {
+    const messages = [v2Assistant({ input: 10, output: 5, cache: { read: 5 } }, 1, { id: "m" })]
+    const pricing: PricingEntry[] = [{ modelID: "m", input: 1, output: 1, cacheRead: 1 }]
+    const messagesBefore = JSON.parse(JSON.stringify(messages))
+    const pricingBefore = JSON.parse(JSON.stringify(pricing))
+    computeV2SidebarTotals(messages, pricing)
+    expect(messages).toEqual(messagesBefore)
+    expect(pricing).toEqual(pricingBefore)
   })
 })

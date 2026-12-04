@@ -291,6 +291,169 @@ describe("toLegacyMessages", () => {
     ])
     expect(out.map((m) => m.id)).toEqual(["u", "a", "c"])
   })
+
+  // ─── Only completed compactions count ──────────────────────────────────────
+
+  it("keeps a compaction explicitly marked as completed", () => {
+    const out = toLegacyMessages([{ id: "ok", type: "compaction", status: "completed" }])
+    expect(out).toHaveLength(1)
+    expect(out[0].parts).toEqual([{ type: "compaction" }])
+  })
+
+  it("drops running and failed compactions so lifecycle noise cannot inflate the count", () => {
+    const out = toLegacyMessages([
+      { id: "run", type: "compaction", status: "running" },
+      { id: "fail", type: "compaction", status: "failed" },
+      { id: "ok", type: "compaction", status: "completed" },
+    ])
+    expect(out).toHaveLength(1)
+    expect(out[0].id).toBe("ok")
+    expect(out[0].parts).toEqual([{ type: "compaction" }])
+  })
+
+  it("still accepts a legacy compaction without a status (v1 shape)", () => {
+    const out = toLegacyMessages([{ type: "compaction", id: "legacy" }])
+    expect(out).toHaveLength(1)
+    expect(out[0].id).toBe("legacy")
+  })
+})
+
+// ─── toLegacyMessages: synthetic / system / skill mapping ────────────────────
+//
+// Host-injected prompt content (`synthetic`, `system`, `skill`) is not typed
+// user input. It is emitted as a synthetic text part plus one empty
+// non-synthetic text part so `analyze-domain`, which skips a user message whose
+// text parts are *all* synthetic, still counts the tokens in SYNTHETICS without
+// creating a USER entry.
+
+describe("toLegacyMessages synthetic/system/skill messages", () => {
+  it("maps a synthetic notice to a user-shaped message with a synthetic part and an empty companion", () => {
+    const out = toLegacyMessages([{ id: "sy", type: "synthetic", text: "Shell command completed" }])
+    expect(out).toHaveLength(1)
+    expect(out[0]).toEqual({
+      id: "sy",
+      info: { role: "user" },
+      parts: [
+        { type: "text", text: "Shell command completed", synthetic: true },
+        { type: "text", text: "" },
+      ],
+    })
+  })
+
+  it("maps system and skill messages the same way, preferring text then description", () => {
+    const out = toLegacyMessages([
+      { id: "sys", type: "system", text: "Mid-session instructions" },
+      { id: "skl", type: "skill", description: "Activated skill body" },
+    ])
+    expect(out).toHaveLength(2)
+    expect(out[0].parts[0]).toEqual({ type: "text", text: "Mid-session instructions", synthetic: true })
+    expect(out[1].parts[0]).toEqual({ type: "text", text: "Activated skill body", synthetic: true })
+    for (const msg of out) {
+      expect(msg.info).toEqual({ role: "user" })
+      // The companion is a non-synthetic empty text part: joined user text stays
+      // empty, so no USER entry is produced, but the message is not wholly
+      // synthetic and is therefore countable.
+      expect(msg.parts[1]).toEqual({ type: "text", text: "" })
+      expect(msg.parts[1].synthetic).toBeUndefined()
+    }
+  })
+
+  it("skips synthetic-like messages with neither text nor description", () => {
+    const out = toLegacyMessages([
+      { id: "a", type: "synthetic" },
+      { id: "b", type: "system", text: "   " },
+      { id: "c", type: "skill" },
+      { id: "keep", type: "synthetic", text: "real" },
+    ])
+    expect(out).toHaveLength(1)
+    expect(out[0].id).toBe("keep")
+  })
+
+  it("does not add the empty companion when a synthetic message already has content", () => {
+    const [msg] = toLegacyMessages([{ type: "synthetic", text: "notice", description: "desc" }])
+    expect(msg.parts).toHaveLength(2)
+    expect(msg.parts.filter((p) => p.synthetic === true)).toHaveLength(1)
+  })
+})
+
+// ─── user prompt attachments: agents/skills ─────────────────────────────────
+
+describe("toLegacyMessages user agents/skills", () => {
+  it("maps an agent attachment to a synthetic part using the mention text, falling back to the name", () => {
+    const out = toLegacyMessages([
+      {
+        type: "user",
+        text: "go",
+        agents: [
+          { name: "reviewer", mention: { text: "@reviewer" } },
+          { name: "explore" },
+          { mention: { text: "@no-name" } },
+        ],
+      },
+    ])
+    expect(out[0].parts).toEqual([
+      { type: "text", text: "go" },
+      { type: "text", text: "@reviewer", synthetic: true },
+      { type: "text", text: "explore", synthetic: true },
+      { type: "text", text: "@no-name", synthetic: true },
+    ])
+  })
+
+  it("maps each skill attachment exactly once, preferring mention text over name/id", () => {
+    const out = toLegacyMessages([
+      {
+        type: "user",
+        // A bare `/skill` invocation: no typed body, only the attachment label.
+        skills: [
+          { id: "s1", name: "lint", mention: { text: "@lint" } },
+          { id: "s2", name: "format" },
+          { id: "s3" },
+          { mention: { text: "   " } },
+        ],
+      },
+    ])
+    const parts = out[0].parts
+    const synthetic = parts.filter((p) => p.synthetic === true)
+    // s4 has no usable content and must not be counted; the rest map once each.
+    expect(synthetic).toEqual([
+      { type: "text", text: "@lint", synthetic: true },
+      { type: "text", text: "format", synthetic: true },
+      { type: "text", text: "s3", synthetic: true },
+    ])
+    // No typed text existed, so the empty companion is appended exactly once.
+    expect(parts[parts.length - 1]).toEqual({ type: "text", text: "" })
+    expect(parts.filter((p) => p.type === "text" && !p.synthetic)).toHaveLength(1)
+    // The mention text is not duplicated with the skill name.
+    expect(parts.filter((p) => p.text === "@lint")).toHaveLength(1)
+    expect(parts.filter((p) => p.text === "lint")).toHaveLength(0)
+  })
+
+  it("does not append an empty companion when the prompt already has typed text", () => {
+    const out = toLegacyMessages([
+      { type: "user", text: "please review", skills: [{ name: "review" }] },
+    ])
+    expect(out[0].parts).toEqual([
+      { type: "text", text: "please review" },
+      { type: "text", text: "review", synthetic: true },
+    ])
+  })
+
+  it("counts a skill attachment and a standalone skill message independently (no double count)", () => {
+    const out = toLegacyMessages([
+      { type: "user", text: "use it", skills: [{ id: "s1", name: "lint" }] },
+      { id: "skill-msg", type: "skill", text: "Activated skill instructions" },
+    ])
+    expect(out).toHaveLength(2)
+    const userSynthetic = out[0].parts.filter((p) => p.synthetic === true)
+    const skillMessageSynthetic = out[1].parts.filter((p) => p.synthetic === true)
+    expect(userSynthetic).toEqual([{ type: "text", text: "lint", synthetic: true }])
+    expect(skillMessageSynthetic).toEqual([
+      { type: "text", text: "Activated skill instructions", synthetic: true },
+    ])
+    // One attachment label + one content body: both distinct, neither duplicated.
+    const totalSynthetic = out.flatMap((m) => m.parts).filter((p) => p.synthetic === true)
+    expect(totalSynthetic).toHaveLength(2)
+  })
 })
 
 // ─── mapFileAttachment: OpenCode 2.0.27 PromptFileAttachment ─────────────────

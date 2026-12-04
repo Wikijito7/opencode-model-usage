@@ -1,7 +1,7 @@
 import { describe, it, expect, spyOn, beforeEach, afterEach } from "bun:test"
 import { type RawUsageRow, type DailyTotal } from "@model-usage/db"
 import * as fs from "node:fs"
-import { migrateV2Cache, CACHE_VERSION, MS_PER_DAY, scheduleDiskSave, flushDiskSave, updateMonthCache, type CachePeriod } from "@model-usage/cache"
+import { migrateV2Cache, CACHE_VERSION, MS_PER_DAY, scheduleDiskSave, flushDiskSave, updateMonthCache, findNullCountMonths, getCachedEarliestTs, setCachedEarliestTs, type CachePeriod } from "@model-usage/cache"
 import { computeUsageDataFromRows, buildHierarchy, computeTrendSeries } from "@model-usage/usage-domain"
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────────
@@ -868,5 +868,81 @@ describe("buildHierarchy edge cases", () => {
     expect(result.labels[0]).toBe(
       new Date(getWeekMondayMs(NOW)).toLocaleString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })
     )
+  })
+})
+
+// ─── Suite 9: findNullCountMonths (source of the dialog backfill queue) ───────
+//
+// The v2 `/usage` dialog enqueues exactly the months this helper returns and
+// then drains them one per tick. Pinning the selection here keeps an accidental
+// "everything is null" regression from turning every dialog open into a
+// full-history scan.
+
+describe("findNullCountMonths", () => {
+  function makeMonth(startMs: number, patch: Partial<CachePeriod> = {}): CachePeriod {
+    return {
+      startMs,
+      endMs: Date.UTC(new Date(startMs).getUTCFullYear(), new Date(startMs).getUTCMonth() + 1, 1),
+      inputTokens: 100,
+      outputTokens: 50,
+      totalCost: 0.01,
+      messageCount: 10,
+      sessionCount: 2,
+      change: null,
+      lastUpdated: 0,
+      weeks: null,
+      days: null,
+      models: null,
+      ...patch,
+    }
+  }
+
+  it("returns months whose message or session count is null or undefined", () => {
+    const missingMessages = makeMonth(Date.UTC(2026, 0, 1), { messageCount: null })
+    const missingSessions = makeMonth(Date.UTC(2026, 1, 1), { sessionCount: null })
+    const bothMissing = makeMonth(Date.UTC(2026, 2, 1), { messageCount: null, sessionCount: null })
+    const legacy = makeMonth(Date.UTC(2026, 3, 1), { messageCount: undefined, sessionCount: undefined })
+
+    const result = findNullCountMonths({
+      a: missingMessages,
+      b: missingSessions,
+      c: bothMissing,
+      d: legacy,
+    })
+
+    expect(result).toEqual([missingMessages, missingSessions, bothMissing, legacy])
+  })
+
+  it("returns nothing when every month already has counts", () => {
+    expect(
+      findNullCountMonths({
+        a: makeMonth(Date.UTC(2026, 0, 1)),
+        b: makeMonth(Date.UTC(2026, 1, 1)),
+      }),
+    ).toEqual([])
+  })
+
+  it("skips falsy entries instead of throwing", () => {
+    const months = {
+      good: makeMonth(Date.UTC(2026, 0, 1), { messageCount: null }),
+      // Simulate a malformed/partial cache map.
+      broken: undefined as unknown as CachePeriod,
+    }
+    const result = findNullCountMonths(months)
+    expect(result).toEqual([months.good])
+  })
+})
+
+// ─── Suite 10: earliest-usage timestamp cache ────────────────────────────────
+
+describe("earliest timestamp cache", () => {
+  it("round-trips a timestamp without re-querying the database", () => {
+    setCachedEarliestTs(Date.UTC(2024, 0, 1))
+    expect(getCachedEarliestTs()).toBe(Date.UTC(2024, 0, 1))
+  })
+
+  it("stores null to represent a known-empty database", () => {
+    setCachedEarliestTs(null)
+    expect(getCachedEarliestTs()).toBeNull()
   })
 })
