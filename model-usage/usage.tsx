@@ -35,7 +35,7 @@ import { resolveThemeColors } from "./wlib/src/core/theme"
 import { toggleSessionSort, clampScrollTop } from "./helpers/session-sort"
 
 import { MS_PER_DAY, CACHE_TTL_MS, PREFETCH_DELAY_MS, type CachePeriod, getMonthCache, flushDiskSave, updateMonthCache, getCachedEarliestTs, setCachedEarliestTs, getCachedMonths, findNullCountMonths } from "./cache"
-import { type Granularity, type TrendsMode, buildHierarchy, findPreviousPeriodTotal, computeTrendSeries, modelCacheKey, prefetchTarget, resolveTrendsMode } from "./usage-domain"
+import { type Granularity, type TrendsMode, buildHierarchy, findPreviousPeriodTotal, computeTrendSeries, modelCacheKey, prefetchTarget, resolveTrendsMode, usageDataBilledTokens, usageDataTotalTokens, findAccountingStaleMonths, isAccountingStale } from "./usage-domain"
 import { PLUGIN_NAME, PLUGIN_VERSION } from "./version"
 
 export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
@@ -187,6 +187,22 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
 
           const modelCache = new Map<string, UsageData>()
           const buildingMonths = new Set<number>()
+          // Background refreshes already in flight, so a stale closed month
+          // cannot queue duplicate DB scans on every repaint.
+          const refreshing = new Set<string>()
+
+          /**
+           * Drop cached week/day views that fall inside a month that was just
+           * recomputed, so the next load rebuilds them from the fresh hierarchy
+           * instead of painting values derived from the stale (zero-filled) month.
+           */
+          function dropSubPeriodCache(monthStart: number, monthEnd: number) {
+            for (const key of [...modelCache.keys()]) {
+              if (!key.startsWith("week:") && !key.startsWith("day:")) continue
+              const ms = Number(key.slice(key.indexOf(":") + 1))
+              if (ms >= monthStart && ms < monthEnd) modelCache.delete(key)
+            }
+          }
 
           function computeAndSetDiff(startMs: number, currentTotal: number) {
             const prev = findPreviousPeriodTotal(startMs, granularity(), getMonthCache)
@@ -220,6 +236,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
             const sessionTimes = "error" in sessResult ? [] : sessResult
             const period = buildHierarchy(rowsResult, sessionTimes, monthStart, monthEnd)
             updateMonthCache(period)
+            dropSubPeriodCache(monthStart, monthEnd)
             return true
           }
 
@@ -245,9 +262,24 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
             }, 0)
           }
 
-          function backfillNullCounts() {
+          /**
+           * Rebuild every cached month that needs raw-row recomputation:
+           * months with missing counts and months aggregated by an older
+           * accounting model (zero-filled migrations included). Closed months
+           * are never covered by the current-month TTL, so this is the only
+           * path that refreshes their billed/cache split. Runs in the
+           * background, one month per tick.
+           */
+          function backfillStaleMonths() {
             if (!db) return
-            for (const month of findNullCountMonths(getCachedMonths())) {
+            const nowMs = Date.now()
+            const earliest = getCachedEarliestTs()
+            const months = getCachedMonths()
+            for (const month of [...findNullCountMonths(months), ...findAccountingStaleMonths(months)]) {
+              // Future months have no data; months ending before the first
+              // usage row cannot have counts either.
+              if (month.startMs > nowMs) continue
+              if (earliest != null && month.endMs <= earliest) continue
               scheduleHierarchyBuild(month.startMs, month.endMs, "month")
             }
           }
@@ -281,7 +313,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
             const usageData = usageResult
             modelCache.set(modelCacheKey(gran, startMs), usageData)
             setViewState(usageData)
-            computeAndSetDiff(startMs, usageData.totalInput + usageData.totalOutput + usageData.totalCacheRead + usageData.totalCacheWrite)
+            computeAndSetDiff(startMs, usageDataBilledTokens(usageData))
             if (!hasLoadedOnce()) setHasLoadedOnce(true)
 
             scheduleHierarchyBuild(startMs, endMs, gran)
@@ -289,10 +321,32 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
           }
 
           function refreshInBackground(startMs: number, endMs: number, gran: Granularity) {
+            const key = modelCacheKey(gran, startMs)
+            if (refreshing.has(key)) return
+            refreshing.add(key)
             setTimeout(() => {
+              refreshing.delete(key)
               if (cleanedUp || !db) return
               runQueryPipeline(startMs, endMs, gran, true)
             }, 0)
+          }
+
+          /** A week/day period is stale when either it or its parent month is. */
+          function periodIsAccountingStale(month: CachePeriod | undefined, period: CachePeriod): boolean {
+            return isAccountingStale(period) || (!!month && isAccountingStale(month))
+          }
+
+          /** Whether the cached period for the current view predates the accounting model. */
+          function cachedPeriodIsAccountingStale(startMs: number, gran: Granularity): boolean {
+            if (gran === "month") {
+              const cached = getMonthCache(startMs)
+              return !!cached && isAccountingStale(cached)
+            }
+            const monthStart = Date.UTC(new Date(startMs).getUTCFullYear(), new Date(startMs).getUTCMonth(), 1)
+            const month = getMonthCache(monthStart)
+            const list = gran === "week" ? month?.weeks : month?.days
+            const period = list?.find(p => p.startMs === startMs)
+            return !!period && periodIsAccountingStale(month, period)
           }
 
           function loadData(forceRefresh: boolean = false) {
@@ -307,9 +361,14 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
               const cachedModelData = modelCache.get(cacheKey)
               if (cachedModelData) {
                 setViewState(cachedModelData)
-                const currentTotal = cachedModelData.totalInput + cachedModelData.totalOutput + cachedModelData.totalCacheRead + cachedModelData.totalCacheWrite
+                const currentTotal = usageDataBilledTokens(cachedModelData)
                 computeAndSetDiff(startMs, currentTotal)
                 if (!hasLoadedOnce()) setHasLoadedOnce(true)
+                // In-memory entries can be seeded from a stale closed month;
+                // paint immediately, then recompute in the background.
+                if (cachedPeriodIsAccountingStale(startMs, gran)) {
+                  refreshInBackground(startMs, endMs, gran)
+                }
                 return
               }
             }
@@ -320,6 +379,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                 const models = fileCached.models ?? []
                 const isCurrent = isCurrentMonth(startMs)
                 const isStale = isCurrent && (Date.now() - fileCached.lastUpdated) >= CACHE_TTL_MS
+                const isAccountingOutdated = isAccountingStale(fileCached)
                 const data: UsageData = {
                   models,
                   totalInput: fileCached.inputTokens,
@@ -332,11 +392,11 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                 setViewState(data)
                 modelCache.set(cacheKey, data)
 
-                const currentTotal = data.totalInput + data.totalOutput + data.totalCacheRead + data.totalCacheWrite
+                const currentTotal = usageDataBilledTokens(data)
                 computeAndSetDiff(startMs, currentTotal)
 
                 if (!hasLoadedOnce()) setHasLoadedOnce(true)
-                if (isStale) refreshInBackground(startMs, endMs, gran)
+                if (isStale || isAccountingOutdated) refreshInBackground(startMs, endMs, gran)
                 return
               }
             } else if (!forceRefresh && (gran === "week" || gran === "day")) {
@@ -348,6 +408,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                 const models = period.models ?? []
                 const isCurrent = gran === "week" ? weekOffset() === 0 : dayOffset() === 0
                 const isStale = isCurrent && (Date.now() - period.lastUpdated) >= CACHE_TTL_MS
+                const isAccountingOutdated = periodIsAccountingStale(monthCached, period)
                 const data: UsageData = {
                   models,
                   totalInput: period.inputTokens,
@@ -360,7 +421,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                 setViewState(data)
                 modelCache.set(cacheKey, data)
 
-                const currentTotal = data.totalInput + data.totalOutput + data.totalCacheRead + data.totalCacheWrite
+                const currentTotal = usageDataBilledTokens(data)
                 computeAndSetDiff(startMs, currentTotal)
 
                 // Prefill adjacent model cache from hierarchy (sync, no DB)
@@ -390,7 +451,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                 }
 
                 if (!hasLoadedOnce()) setHasLoadedOnce(true)
-                if (isStale) refreshInBackground(startMs, endMs, gran)
+                if (isStale || isAccountingOutdated) refreshInBackground(startMs, endMs, gran)
                 return
               }
             }
@@ -425,7 +486,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
             { key: "m",        cmd: "usage.toggleMode",  desc: "Mode" },
             { key: "o",        cmd: "usage.toggleSort",  desc: "Sort" },
             { key: "g",        cmd: "usage.trends",      desc: "Trends" },
-            { key: "l",        cmd: "usage.toggleTrendsLock", desc: "Lock trends" },
+            { key: "l",        cmd: "usage.toggleTrendsLock", desc: "Pin trends" },
             { key: "s",        cmd: "usage.toggleSessionView", desc: "Session View" },
             { key: "enter",    cmd: "usage.openSession",  desc: "Open Session" },
             { key: "e",        cmd: "usage.export",      desc: "Export" },
@@ -733,10 +794,11 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                   setMinDayOffset(off.minDayOffset)
                   setCachedEarliestTs(earliestMs)
                 }
-                backfillNullCounts()
+                backfillStaleMonths()
               }, 0)
             })
             onCleanup(() => {
+              refreshing.clear()
               if (cleanupKeyLayer) {
                 try { cleanupKeyLayer() } catch { /* ignore */ }
                 cleanupKeyLayer = null
@@ -799,9 +861,17 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                   ) : (
                     (() => {
                       const data = viewState() as UsageData
-                      const { models, totalInput, totalOutput, totalCacheRead, totalCacheWrite, totalCost } = data
+                      const { models, totalInput, totalOutput, totalCacheRead, totalCacheWrite, totalReasoning, totalCost } = data
                       const sortedModels = sortModels(models, sortKey())
-                      const totalTokens = totalInput + totalOutput + totalCacheRead + totalCacheWrite
+                      // Primary "Total" is BILLED tokens only: billed input +
+                      // output, matching the sidebar's ↑ + ↓ lines. Cache reads
+                      // otherwise dwarf the billed volume and make the total
+                      // look hundreds of millions of tokens too large.
+                      const billedTokens = usageDataBilledTokens(data)
+                      // Raw (cache-inclusive) total stays the token-share base:
+                      // per-model rows report raw counts, so their % must use
+                      // the same denominator. It is not the header Total.
+                      const totalTokens = usageDataTotalTokens(data)
                       const moneySort = sortKey() === "cost" || sortKey() === "price"
                       const shareTotal = moneySort ? totalCost : totalTokens
                       const hasCost = totalCost > 0
@@ -810,13 +880,22 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
 
                       const summary = (
                         <>
-                          <text fg={fg}>Total: {fmt(totalTokens)} tokens{hasCost ? ` (${fmtCost(totalCost)})` : ""}{(() => {
+                          {/* Token Total is billed; the $ figure stays the
+                              provider-reported cost (cache-weighted). The two
+                              intentionally use different bases. */}
+                          <text fg={fg}>Total: {fmt(billedTokens)} tokens{hasCost ? ` (${fmtCost(totalCost)})` : ""}{(() => {
                             const d = diffInfo()
                             if (d.text === "\u2014") return ""
                             return `  ${d.arrow} ${d.text}`
                           })()}</text>
-                          <text fg={muted}>  {"\u2191"} Input:  {fmt(totalInput)} tokens</text>
-                          <text fg={muted}>  {"\u2193"} Output: {fmt(totalOutput)} tokens</text>
+                          <text fg={muted}>  {"\u2191"} Billed input: {fmt(totalInput)} tokens</text>
+                          <text fg={muted}>  {"\u25ce"} Cached read:  {fmt(totalCacheRead ?? 0)} tokens</text>
+                          <text fg={muted}>  {"\u270e"} Cache write:  {fmt(totalCacheWrite ?? 0)} tokens</text>
+                          <text fg={muted}>  {"\u2726"} Reasoning:    {fmt(totalReasoning ?? 0)} tokens</text>
+                          <text fg={muted}>  {"\u2193"} Output:       {fmt(totalOutput)} tokens</text>
+                          {/* Per-model rows report raw (cache-inclusive) counts;
+                              this secondary line is the total they sum to. */}
+                          <text fg={muted}>  {"\u03a3"} Total incl. cache: {fmt(totalTokens)} tokens</text>
                           {(() => {
                             const state = resolveProjection(totalCost, granularity() === "month" && monthOffset() === 0, getDayOfMonth(), getDaysInMonth())
                             switch (state.kind) {
@@ -842,7 +921,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                             <text> </text>
                             <box flexDirection="row" gap={1}>
                               <text fg={fg}><b>Trends</b></text>
-                              <text fg={muted}>· {windowDesc} · {trendsMode() === "follow" ? "following now" : "locked to period"}</text>
+                              <text fg={muted}>· {windowDesc} · {trendsMode() === "follow" ? "Live" : "Pinned to viewed period"}</text>
                             </box>
                             <text> </text>
                             {series.values.map((v, i) => {

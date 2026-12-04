@@ -12,6 +12,7 @@ import {
   findNullCountMonths,
   type CachePeriod,
 } from "@model-usage/cache"
+import { ACCOUNTING_VERSION, isAccountingStale } from "@model-usage/usage-domain"
 
 // ─── Disk-write isolation ──────────────────────────────────────────────────────
 // Mock writeFileSync for the whole file so no test ever touches the real
@@ -327,6 +328,44 @@ describe("migrateV5Cache", () => {
     expect(month.weeks![0].reasoningTokens).toBe(0)
     expect(month.weeks![0].days![0].cacheReadTokens).toBe(0)
     expect(month.days![0].cacheWriteTokens).toBe(0)
+  })
+
+  it("drops any accounting stamp from month, week, and day periods", () => {
+    // A migrated period is only zero-filled, never recomputed, so an inherited
+    // stamp would make the dialog trust its old billed/cache split forever.
+    const input = {
+      months: {
+        "1000": {
+          accountingVersion: ACCOUNTING_VERSION,
+          inputTokens: 100,
+          outputTokens: 50,
+          weeks: [
+            { accountingVersion: ACCOUNTING_VERSION, days: [{ accountingVersion: ACCOUNTING_VERSION }] },
+          ],
+          days: [{ accountingVersion: ACCOUNTING_VERSION }],
+        },
+      },
+    }
+    const result = migrateV5Cache(input)
+    const month = result.months["1000"]
+
+    expect(month.accountingVersion).toBeUndefined()
+    expect(month.weeks![0].accountingVersion).toBeUndefined()
+    expect(month.weeks![0].days![0].accountingVersion).toBeUndefined()
+    expect(month.days![0].accountingVersion).toBeUndefined()
+
+    // The whole migrated hierarchy is now queued for a real rescan.
+    expect(isAccountingStale(month)).toBe(true)
+    expect(isAccountingStale(month.weeks![0])).toBe(true)
+    expect(isAccountingStale(month.days![0])).toBe(true)
+  })
+
+  it("does not mutate the input snapshot when dropping the accounting stamp", () => {
+    const input = {
+      months: { "1000": { accountingVersion: ACCOUNTING_VERSION } },
+    }
+    migrateV5Cache(input)
+    expect(input.months["1000"].accountingVersion).toBe(ACCOUNTING_VERSION)
   })
 
   it("zero-fills model cache/reasoning totals without dropping existing model data", () => {

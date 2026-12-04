@@ -173,11 +173,12 @@ export interface UsageSidebarProps {
   host: WlibHost<SemanticThemePalette>
   session_id: string
   /**
-   * TODO(db-message-source): the persistent-message DB agent can inject the
-   * family's pre-aggregated totals here. When set, the sidebar renders these
-   * instead of aggregating the in-memory `message.list` window (which only
-   * holds the newest ~20 messages). A plain value or a Solid accessor is
-   * accepted; `null`/omitted falls back to the in-memory aggregation below.
+   * Authoritative family totals from the persistent-message DB, injected by
+   * `sidebar-data.tsx` (stale-while-revalidate). When set, the sidebar renders
+   * these instead of aggregating the in-memory `message.list` window (which
+   * only holds the newest ~20 messages). A plain value or a Solid accessor is
+   * accepted; `null`/omitted — including the first paint before the deferred
+   * DB refresh lands — falls back to the in-memory aggregation below.
    */
   familyTotals?: SidebarTotals | (() => SidebarTotals | null) | null
 }
@@ -367,21 +368,6 @@ function UsageSidebar(props: UsageSidebarProps) {
     return buildUsageHeaderLabel(info.providerID, info.modelID)
   })
 
-  /**
-   * Family scope clarification (Row3 decision).
-   *
-   * `session.family` resolves to the root, so a subagent tab shows the root's
-   * totals plus every sibling — not just that subagent's subtree as v1 did.
-   * We keep the root-family totals (they are the useful per-root billing
-   * numbers) and label the scope so a subagent tab is never mistaken for a
-   * standalone session.
-   */
-  const familyScopeLabel = createMemo(() => {
-    const root = safeRoot(props.context, props.session_id)
-    if (root !== props.session_id) return "Subagent · totals include root session"
-    return familyIDs().length > 1 ? "Root session · totals include subagents" : null
-  })
-
   const cacheHitRate = createMemo(() => {
     const cacheRead = totals().cacheRead ?? 0
     const nonCached = totals().nonCachedInput ?? 0
@@ -395,7 +381,6 @@ function UsageSidebar(props: UsageSidebarProps) {
       {hasActiveModel() ? (
         <>
           <text fg={fg}><strong>{providerLabel()}</strong></text>
-          {familyScopeLabel() ? <text fg={muted}>{familyScopeLabel()}</text> : null}
           <text fg={muted}>Cost estimation</text>
           {/*
             ↑ is billed (non-cached) input. Cache-read tokens are the cached
@@ -406,22 +391,22 @@ function UsageSidebar(props: UsageSidebarProps) {
             shard stays input-side (billed + cache pricing); tokens are
             billed-only.
           */}
-          <text fg={fg}>{("↑ " + (totals().nonCachedInput ?? 0).toLocaleString() + " tokens").padEnd(32) + " $" + totals().inputCost.toFixed(2)}</text>
-          <text fg={fg}>{("↓ " + totals().outputTokens.toLocaleString() + " tokens").padEnd(32) + " $" + totals().outputCost.toFixed(2)}</text>
+          <text fg={fg}>{("↑ " + (totals().nonCachedInput ?? 0).toLocaleString() + " tokens").padEnd(26) + "$" + totals().inputCost.toFixed(2)}</text>
+          <text fg={fg}>{("↓ " + totals().outputTokens.toLocaleString() + " tokens").padEnd(26) + "$" + totals().outputCost.toFixed(2)}</text>
           {(totals().reasoningTokens ?? 0) > 0 ? (
             <text fg={muted}>{"✦ " + (totals().reasoningTokens ?? 0).toLocaleString() + " reasoning"}</text>
           ) : null}
+          {(totals().cacheRead ?? 0) > 0 ? (
+            <text fg={muted}>{"◎ " + (totals().cacheRead ?? 0).toLocaleString() + " cache read"}</text>
+          ) : null}
           {(totals().cacheWrite ?? 0) > 0 ? (
             <text fg={muted}>{"✎ " + (totals().cacheWrite ?? 0).toLocaleString() + " cache write"}</text>
-          ) : null}
-          {(totals().cacheRead ?? 0) > 0 ? (
-            <text fg={muted}>{"◎ " + (totals().cacheRead ?? 0).toLocaleString() + " tokens"}</text>
           ) : null}
           {cacheHitRate() !== null ? (
             <text fg={fg}>{cacheHitRate() + "% cache hit"}</text>
           ) : null}
           <text fg={fg}>
-            {"Total".padEnd(32) + " $" + ((totals().inputCost ?? 0) + (totals().outputCost ?? 0)).toFixed(2)}
+            {"Total".padEnd(26) + "$" + ((totals().inputCost ?? 0) + (totals().outputCost ?? 0)).toFixed(2)}
           </text>
           {isCopilotActive() ? (
             <>

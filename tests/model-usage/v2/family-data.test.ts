@@ -8,6 +8,8 @@ import { join } from "node:path"
 const root = join(import.meta.dir, "..", "..", "..", "model-usage")
 
 let loadFamilyUsage: typeof import("@model-usage/v2/family-data").loadFamilyUsage
+let loadFamilyUsageShared: typeof import("@model-usage/v2/family-data").loadFamilyUsageShared
+let closeSharedFamilyDatabases: typeof import("@model-usage/v2/family-data").closeSharedFamilyDatabases
 let modelStatsFromBreakdown: typeof import("@model-usage/v2/family-data").modelStatsFromBreakdown
 
 beforeAll(() => {
@@ -16,6 +18,8 @@ beforeAll(() => {
   const realPath = join(root, "v2", "family-data.ts") + "?real"
   const real = require(realPath) as typeof import("@model-usage/v2/family-data")
   loadFamilyUsage = real.loadFamilyUsage
+  loadFamilyUsageShared = real.loadFamilyUsageShared
+  closeSharedFamilyDatabases = real.closeSharedFamilyDatabases
   modelStatsFromBreakdown = real.modelStatsFromBreakdown
 })
 
@@ -46,6 +50,8 @@ const state = {
 let spies: Array<{ mockRestore: () => void }> = []
 
 beforeEach(() => {
+  // Drop any handle left over by a previous test before counting opens.
+  closeSharedFamilyDatabases()
   state.openResult = { db: fakeDb }
   state.totals = null
   state.breakdown = []
@@ -66,6 +72,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  closeSharedFamilyDatabases()
   for (const spy of spies) spy.mockRestore()
   spies = []
 })
@@ -173,6 +180,86 @@ describe("loadFamilyUsage", () => {
     expect(() => loadFamilyUsage("root")).not.toThrow()
     expect(loadFamilyUsage("root")).toBeNull()
     expect(state.closed).toBe(2)
+  })
+})
+
+describe("loadFamilyUsageShared", () => {
+  it("returns null for an empty session id without opening the database", () => {
+    expect(loadFamilyUsageShared("")).toBeNull()
+    expect(state.openCalls).toBe(0)
+  })
+
+  it("opens the database once and reuses the read-only handle across loads", () => {
+    state.totals = totals()
+    state.breakdown = breakdown()
+
+    const first = loadFamilyUsageShared("root")
+    const second = loadFamilyUsageShared("root")
+
+    expect(first).not.toBeNull()
+    expect(second).toEqual(first)
+    expect(state.openCalls).toBe(1)
+    // The cached handle must stay open between refreshes.
+    expect(state.closed).toBe(0)
+  })
+
+  it("does not cache a failed open, so a database created later is picked up", () => {
+    state.openResult = { db: null, error: "missing" }
+    expect(loadFamilyUsageShared("root")).toBeNull()
+    expect(state.openCalls).toBe(1)
+
+    state.openResult = { db: fakeDb }
+    state.totals = totals()
+
+    expect(loadFamilyUsageShared("root")).not.toBeNull()
+    expect(state.openCalls).toBe(2)
+    expect(state.closed).toBe(0)
+  })
+
+  it("keeps the handle when a family query returns null instead of throwing", () => {
+    // Absent/empty family: this is not a broken handle, so it must not be
+    // dropped and the next refresh must not reopen the database.
+    state.totals = null
+    expect(loadFamilyUsageShared("root")).toBeNull()
+
+    state.totals = totals()
+    expect(loadFamilyUsageShared("root")).not.toBeNull()
+    expect(state.openCalls).toBe(1)
+    expect(state.closed).toBe(0)
+  })
+
+  it("drops the cached handle when a query throws and reopens on the next call", () => {
+    state.totals = totals()
+
+    spies[1].mockRestore()
+    spies[1] = spyOn(dbModule, "queryFamilyTotals").mockImplementation(() => {
+      throw new Error("rotated database")
+    })
+
+    expect(loadFamilyUsageShared("root")).toBeNull()
+    expect(state.openCalls).toBe(1)
+    // The broken handle is closed and evicted.
+    expect(state.closed).toBe(1)
+
+    spies[1].mockRestore()
+    spies[1] = spyOn(dbModule, "queryFamilyTotals").mockImplementation(() => state.totals)
+
+    expect(loadFamilyUsageShared("root")).not.toBeNull()
+    // Reopened and revalidated instead of reusing the dropped handle.
+    expect(state.openCalls).toBe(2)
+    expect(state.closed).toBe(1)
+  })
+
+  it("closes every cached handle and reopens on the next load", () => {
+    state.totals = totals()
+    expect(loadFamilyUsageShared("root")).not.toBeNull()
+    expect(state.closed).toBe(0)
+
+    closeSharedFamilyDatabases()
+    expect(state.closed).toBe(1)
+
+    expect(loadFamilyUsageShared("root")).not.toBeNull()
+    expect(state.openCalls).toBe(2)
   })
 })
 

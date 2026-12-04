@@ -50,10 +50,12 @@ export interface UsageRow {
  * Aggregated usage for a window.
  *
  * `totalInput` is the non-cached (billed) input count; cache-read/write are
- * tracked separately because they bill at different rates. The raw token total
- * (`input + output + cacheRead + cacheWrite`) is what the UI labels "Total".
+ * tracked separately because they bill at different rates. The dialog's
+ * primary "Total" is the billed total (`input + output`), matching the
+ * sidebar; the raw cache-inclusive total (`input + output + cacheRead +
+ * cacheWrite`) is kept for token-share denominators and exports.
  * `totalReasoning` is reported separately (it overlaps output on some
- * providers), so it is never added to the raw total.
+ * providers), so it is never added to either total.
  */
 export interface UsageData {
   models: ModelUsage[]

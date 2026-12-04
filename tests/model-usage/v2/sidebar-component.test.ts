@@ -228,8 +228,8 @@ describe("active model precedence", () => {
   })
 })
 
-describe("header scope", () => {
-  it("labels a subagent tab with the root-family scope", () => {
+describe("header scope (removed)", () => {
+  it("omits the scope label on a subagent tab even though it renders root-family totals", () => {
     const harness = makeHarness({
       sessionID: "sub",
       config: "anthropic/claude",
@@ -237,23 +237,48 @@ describe("header scope", () => {
       family: ["root"],
     })
     const text = collectText(render(harness))
-    expect(text).toContain("Subagent · totals include root session")
+
+    // The scope header was removed entirely: a subagent tab shows the root
+    // family totals with no scope clarification line above "Cost estimation".
+    expect(text).toContain("Anthropic Usage")
+    expect(text.some((line) => line.includes("Subagent"))).toBe(false)
+    expect(text.some((line) => line.includes("totals include root session"))).toBe(false)
+    expect(text.some((line) => line.includes("Root session"))).toBe(false)
   })
 
-  it("labels a root with subagents as a root-family scope", () => {
+  it("omits the scope label on a root with subagents", () => {
     const harness = makeHarness({
       sessionID: "root",
       config: "anthropic/claude",
       family: ["root", "sub"],
     })
     const text = collectText(render(harness))
-    expect(text).toContain("Root session · totals include subagents")
+
+    expect(text).toContain("Anthropic Usage")
+    expect(text.some((line) => line.includes("Root session"))).toBe(false)
+    expect(text.some((line) => line.includes("totals include subagents"))).toBe(false)
+    expect(text.some((line) => line.includes("Subagent"))).toBe(false)
   })
 
   it("omits the scope line for a standalone session", () => {
     const harness = makeHarness({ sessionID: "s1", config: "anthropic/claude", family: ["s1"] })
     const text = collectText(render(harness))
     expect(text.some((line) => line.includes("Subagent") || line.includes("Root session"))).toBe(false)
+  })
+
+  it("renders the title immediately followed by the cost caption", () => {
+    const harness = makeHarness({
+      sessionID: "sub",
+      config: "anthropic/claude",
+      roots: { sub: "root" },
+      family: ["root"],
+    })
+    const text = collectText(render(harness))
+
+    const title = text.indexOf("Anthropic Usage")
+    const caption = text.indexOf("Cost estimation")
+    expect(title).toBeGreaterThanOrEqual(0)
+    expect(caption).toBe(title + 1)
   })
 })
 
@@ -283,7 +308,7 @@ describe("familyTotals prop", () => {
     expect(getComputeCalls()).toBe(0)
     expect(text.some((line) => line.includes("↑ 111 tokens"))).toBe(true)
     expect(text.some((line) => line.includes("222 tokens"))).toBe(true)
-    expect(text.some((line) => line.includes("◎ 444 tokens"))).toBe(true)
+    expect(text.some((line) => line.includes("◎ 444 cache read"))).toBe(true)
     expect(text.some((line) => line.includes("5 cache write"))).toBe(true)
     expect(text.some((line) => line.includes("6 reasoning"))).toBe(true)
     // cacheHitRate = 444 / (444 + 111) = 80%.
@@ -292,9 +317,24 @@ describe("familyTotals prop", () => {
     expect(text.some((line) => line.includes("$2.50"))).toBe(true)
     expect(text.some((line) => line.includes("$4.00"))).toBe(true)
     expect(text.some((line) => line.includes("999,999"))).toBe(false)
+
+    // Original layout is locked: label padded to 26 columns, then `$` with no
+    // extra space. No compact formatting (`1.5K`, `1.1e3`, …) and no padEnd(32).
+    const billedLine = text.find((line) => line.startsWith("↑ "))
+    const outputLine = text.find((line) => line.startsWith("↓ "))
+    const cachedLine = text.find((line) => line.startsWith("◎ "))
+    const totalLine = text.find((line) => line.startsWith("Total"))
+    expect(billedLine).toBe("↑ 111 tokens".padEnd(26) + "$1.50")
+    expect(outputLine).toBe("↓ 222 tokens".padEnd(26) + "$2.50")
+    expect(cachedLine).toBe("◎ 444 cache read")
+    expect(totalLine).toBe("Total".padEnd(26) + "$4.00")
+    // The cost shard starts at column 26, not 32.
+    expect(billedLine!.indexOf("$")).toBe(26)
+    expect(outputLine!.indexOf("$")).toBe(26)
+    expect(totalLine!.indexOf("$")).toBe(26)
   })
 
-  it("renders the cost lines in the short-label order ↑, ↓, ✦, ✎, ◎, % hit", () => {
+  it("renders the cost lines in the short-label order ↑, ↓, ✦, ◎, ✎, % hit", () => {
     const harness = makeHarness({ config: "anthropic/claude" })
     const injected = {
       ...ZERO_TOTALS,
@@ -321,13 +361,17 @@ describe("familyTotals prop", () => {
     // …in the documented order, with the hit rate last and above Total.
     expect(billed).toBeLessThan(output)
     expect(output).toBeLessThan(reasoning)
-    expect(reasoning).toBeLessThan(cacheWrite)
-    expect(cacheWrite).toBeLessThan(cacheRead)
-    expect(cacheRead).toBeLessThan(hitRate)
+    expect(reasoning).toBeLessThan(cacheRead)
+    expect(cacheRead).toBeLessThan(cacheWrite)
+    expect(cacheWrite).toBeLessThan(hitRate)
     expect(hitRate).toBeLessThan(total)
     // Short labels: no verbose prefixes survive.
     expect(text.some((line) => line.includes("Billed input"))).toBe(false)
     expect(text.some((line) => line.includes("Cached read"))).toBe(false)
+    // The $ shard sits at the original 26-column pad, not 32.
+    expect(text[billed].indexOf("$")).toBe(26)
+    expect(text[output].indexOf("$")).toBe(26)
+    expect(text[total].indexOf("$")).toBe(26)
   })
 
   it("shows billed input, not the inflated billed+cached aggregate", () => {
@@ -353,7 +397,7 @@ describe("familyTotals prop", () => {
 
     const cached = text.find((line) => line.includes("◎ "))
     expect(cached).toBeDefined()
-    expect(cached).toContain("189,000,000 tokens")
+    expect(cached).toContain("189,000,000 cache read")
 
     // cacheRead / (cacheRead + nonCachedInput) = 189M / 191M → 99%.
     expect(text.some((line) => line.includes("99% cache hit"))).toBe(true)

@@ -24,6 +24,12 @@ export interface CachePeriod {
   /** Reasoning tokens (a subset of output for most providers). */
   reasoningTokens: number
   totalCost: number
+  /**
+   * Accounting-model version this period was aggregated with. Missing on
+   * periods migrated/zero-filled by an older plugin; see `ACCOUNTING_VERSION`
+   * in `usage-domain.ts`.
+   */
+  accountingVersion?: number
   messageCount: number | null
   sessionCount: number | null
   change: number | null
@@ -116,6 +122,9 @@ function normalizeCacheAccounting(months: Record<string, any>): void {
     fillNumber(period, "cacheReadTokens")
     fillNumber(period, "cacheWriteTokens")
     fillNumber(period, "reasoningTokens")
+    // A migrated period was only zero-filled, never recomputed from raw rows;
+    // drop any accounting stamp so the dialog queues it for a real rescan.
+    delete period.accountingVersion
     normalizeUsageModels(period.models)
     if (Array.isArray(period.weeks)) for (const w of period.weeks) visit(w)
     if (Array.isArray(period.days)) for (const d of period.days) visit(d)

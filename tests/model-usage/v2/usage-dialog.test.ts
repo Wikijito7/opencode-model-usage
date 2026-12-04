@@ -236,13 +236,23 @@ function collectText(node: unknown, out: string[] = []): string[] {
   return out
 }
 
-function monthRow(providerID: string, modelID: string, input: number, output: number, cost: number) {
+function monthRow(
+  providerID: string,
+  modelID: string,
+  input: number,
+  output: number,
+  cost: number,
+  extras: { cacheRead?: number; cacheWrite?: number; reasoning?: number } = {},
+) {
   return {
     time_created: Date.UTC(2026, 6, 10),
     provider_id: providerID,
     model_id: modelID,
     input_tokens: input,
     output_tokens: output,
+    cache_read_tokens: extras.cacheRead ?? 0,
+    cache_write_tokens: extras.cacheWrite ?? 0,
+    reasoning_tokens: extras.reasoning ?? 0,
     cost,
   }
 }
@@ -378,6 +388,115 @@ describe("usage month view", () => {
   })
 })
 
+describe("usage total accounting", () => {
+  it("shows the billed Total and a separate cache-inclusive Σ reconciliation line", async () => {
+    dbState.rawRows = [
+      monthRow("opencode-go", "gpt-5", 100, 50, 0, { cacheRead: 300, cacheWrite: 20, reasoning: 10 }),
+    ]
+    const h = makeHarness()
+    try {
+      await h.run()
+      const text = collectText(h.getTree()).join("")
+
+      // Billed Total: input + output only.
+      expect(text).toContain("Total: 150 tokens")
+      expect(text).not.toContain("Total: 470 tokens")
+
+      // Every component has its own line.
+      expect(text).toContain("Billed input: 100 tokens")
+      expect(text).toMatch(/Cached read:\s+300 tokens/)
+      expect(text).toMatch(/Cache write:\s+20 tokens/)
+      expect(text).toMatch(/Reasoning:\s+10 tokens/)
+      expect(text).toMatch(/Output:\s+50 tokens/)
+
+      // Secondary Σ line reconciles the raw cache-inclusive total the model
+      // rows sum to (100 + 50 + 300 + 20 = 470).
+      expect(text).toContain("Σ Total incl. cache: 470 tokens")
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+
+  it("shows the realistic billed total without the cache read inflation", async () => {
+    dbState.rawRows = [
+      monthRow("opencode-go", "gpt-5", 11_000_000, 800_000, 0, { cacheRead: 310_000_000, cacheWrite: 2_000_000 }),
+    ]
+    const h = makeHarness()
+    try {
+      await h.run()
+      const text = collectText(h.getTree()).join("")
+
+      expect(text).toContain("Total: 11,800,000 tokens")
+      expect(text).not.toContain("Total: 323,800,000 tokens")
+      expect(text).toContain("Σ Total incl. cache: 323,800,000 tokens")
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+
+  it("keeps the provider-reported $ figure on the billed Total line", async () => {
+    dbState.rawRows = [
+      monthRow("anthropic", "claude", 100, 50, 0.25, { cacheRead: 300 }),
+    ]
+    const h = makeHarness()
+    try {
+      await h.run()
+      const text = collectText(h.getTree()).join("")
+
+      expect(text).toContain("Total: 150 tokens ($0.25)")
+      expect(text).toContain("Σ Total incl. cache: 450 tokens")
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+
+  it("computes per-model shares against the raw cache-inclusive denominator", async () => {
+    dbState.rawRows = [
+      // Raw 450 (billed 150), cache-heavy.
+      monthRow("a", "m1", 100, 50, 0, { cacheRead: 300 }),
+      // Raw 75 (billed 75), no cache.
+      monthRow("b", "m2", 50, 25, 0),
+    ]
+    const h = makeHarness()
+    try {
+      await h.run()
+      const text = collectText(h.getTree()).join("")
+
+      // Rows report raw token counts, so the share base must include cache:
+      // 450 / 525 ≈ 85.7% and 75 / 525 ≈ 14.3%.
+      expect(text).toContain("450 tokens (85.7%)")
+      expect(text).toContain("75 tokens (14.3%)")
+
+      // The billed denominator would wrongly produce these.
+      expect(text).not.toContain("66.7%")
+      expect(text).not.toContain("33.3%")
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+
+  it("renders the ↑◎✎✦↓ per-model breakdown", async () => {
+    dbState.rawRows = [
+      monthRow("p", "m", 100, 50, 0, { cacheRead: 300, cacheWrite: 20, reasoning: 10 }),
+    ]
+    const h = makeHarness()
+    try {
+      await h.run()
+      const text = collectText(h.getTree()).join("")
+
+      // Billed input, cached read, cache write, reasoning, output.
+      expect(text).toContain("↑ 100  ◎ 300  ✎ 20  ✦ 10  ↓ 50")
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+})
+
 describe("usage earliest timestamp", () => {
   it("reuses the cached earliest timestamp and skips the DB scan", async () => {
     cacheState.cachedEarliest = Date.UTC(2024, 0, 1)
@@ -433,13 +552,13 @@ describe("usage trends lock", () => {
 
       const render = h.getRender()
       if (!render) throw new Error("render callback was not captured")
-      expect(collectText(render()).join("")).toContain("following now")
+      expect(collectText(render()).join("")).toContain("· Live")
 
       await h.runCommand("usage.toggleTrendsLock")
-      expect(collectText((h.getRender()!)()).join("")).toContain("locked to period")
+      expect(collectText((h.getRender()!)()).join("")).toContain("Pinned to viewed period")
 
       await h.runCommand("usage.toggleTrendsLock")
-      expect(collectText((h.getRender()!)()).join("")).toContain("following now")
+      expect(collectText((h.getRender()!)()).join("")).toContain("· Live")
     })
   })
 
@@ -453,7 +572,7 @@ describe("usage trends lock", () => {
         await h.runCommand("usage.trends")
         const render = h.getRender()
         if (!render) throw new Error("render callback was not captured")
-        expect(collectText(render()).join("")).toContain("locked to period")
+        expect(collectText(render()).join("")).toContain("Pinned to viewed period")
       })
     } finally {
       if (previous === undefined) delete process.env.OPENCODE_MODEL_USAGE_TRENDS_MODE
@@ -471,7 +590,7 @@ describe("usage trends lock", () => {
 
       render()
       expect(trendState.nowCalls.at(-1)).toBe(NOW)
-      expect(collectText(render()).join("")).toContain("following now")
+      expect(collectText(render()).join("")).toContain("· Live")
 
       const ticksBefore = h.timerDelays.filter((ms) => ms === 30_000).length
       expect(ticksBefore).toBeGreaterThanOrEqual(1)
@@ -505,7 +624,7 @@ describe("usage trends lock", () => {
       await h.runCommand("usage.toggleTrendsLock")
       render()
       expect(trendState.nowCalls.at(-1)).toBe(anchor)
-      expect(collectText(render()).join("")).toContain("locked to period")
+      expect(collectText(render()).join("")).toContain("Pinned to viewed period")
 
       // A later live tick moves the follow clock but must not move the anchor.
       setSystemTime(new Date(NOW + 300_000))
@@ -514,13 +633,13 @@ describe("usage trends lock", () => {
       h.timers[tickIndex]()
       render()
       expect(trendState.nowCalls.at(-1)).toBe(anchor)
-      expect(collectText(render()).join("")).toContain("locked to period")
+      expect(collectText(render()).join("")).toContain("Pinned to viewed period")
 
       // Unlocking reloads immediately at the live clock, not the frozen anchor.
       await h.runCommand("usage.toggleTrendsLock")
       render()
       expect(trendState.nowCalls.at(-1)).toBe(NOW + 300_000)
-      expect(collectText(render()).join("")).toContain("following now")
+      expect(collectText(render()).join("")).toContain("· Live")
     })
   })
 })
@@ -652,6 +771,175 @@ describe("usage backfill queue", () => {
       expect(h.timers.length).toBe(timersBefore)
       expect(dbState.rawRowCalls).toBe(1)
       expect(cacheState.updateCalls).toEqual([JULY])
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+})
+
+describe("usage accounting stale rescan", () => {
+  const ACCOUNTING_VERSION = 1
+  const TODAY = Date.UTC(2026, 6, 15)
+
+  function cachedPeriod(startMs: number, endMs: number, patch: Record<string, unknown> = {}) {
+    return {
+      startMs,
+      endMs,
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalCost: 0,
+      messageCount: 10,
+      sessionCount: 2,
+      change: null,
+      lastUpdated: NOW,
+      weeks: null,
+      days: null,
+      models: [],
+      ...patch,
+    }
+  }
+
+  function cachedMonth(startMs: number, patch: Record<string, unknown> = {}) {
+    const d = new Date(startMs)
+    const endMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1)
+    return cachedPeriod(startMs, endMs, patch)
+  }
+
+  it("paints a stale closed month immediately, then rescans it in the background", async () => {
+    // A month aggregated by an older accounting model: huge cache-inclusive
+    // totals and no stamp. It must be painted as-is (no loading flash) while a
+    // recompute is queued for the next tick.
+    cacheState.monthCache.set(
+      JULY,
+      cachedMonth(JULY, { inputTokens: 999_999, outputTokens: 0, lastUpdated: NOW }),
+    )
+    dbState.rawRows = [monthRow("opencode-go", "gpt-5", 100, 50, 0)]
+    const h = makeHarness()
+    try {
+      await h.run()
+
+      // First paint uses the stale cached split, without touching the DB.
+      expect(collectText(h.getTree()).join("")).toContain("Total: 999,999 tokens")
+      expect(dbState.rawRowCalls).toBe(0)
+
+      // A background refresh was scheduled (delay 0) and lands on the next tick.
+      const refreshIndex = h.timerDelays.indexOf(0)
+      expect(refreshIndex).toBeGreaterThanOrEqual(0)
+      h.timers[refreshIndex]()
+
+      expect(dbState.rawRowCalls).toBe(1)
+      expect(cacheState.updateCalls).toContain(JULY)
+      const render = h.getRender()
+      if (!render) throw new Error("render callback was not captured")
+      expect(collectText(render()).join("")).toContain("Total: 150 tokens")
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+
+  it("queues accounting-stale months even when their counts are present", async () => {
+    // Counts are non-null, so `findNullCountMonths` would miss these months;
+    // the accounting stamp is the only signal that they need a rebuild.
+    cacheState.cachedMonths = {
+      [String(JUNE)]: cachedMonth(JUNE),
+    }
+    dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
+    const h = makeHarness()
+    try {
+      await h.run()
+      expect(cacheState.updateCalls).toEqual([JULY])
+
+      const timersBefore = h.timers.length
+      h.timers[h.timers.length - 1]() // delayed onMount: enqueue + start
+      expect(dbState.rawRowCalls).toBe(1) // scheduled, not scanned yet
+      expect(h.timers.length).toBe(timersBefore + 1)
+
+      h.timers[h.timers.length - 1]() // June rebuild
+      expect(dbState.rawRowCalls).toBe(2)
+      expect(cacheState.updateCalls).toEqual([JULY, JUNE])
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+
+  it("does not rescan months already stamped with the current accounting version", async () => {
+    cacheState.cachedMonths = {
+      [String(JUNE)]: cachedMonth(JUNE, { accountingVersion: ACCOUNTING_VERSION }),
+    }
+    dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
+    const h = makeHarness()
+    try {
+      await h.run()
+      const timersBefore = h.timers.length
+      h.timers[h.timers.length - 1]() // delayed onMount
+
+      // Nothing eligible → nothing queued, nothing scheduled, no extra scan.
+      expect(h.timers.length).toBe(timersBefore)
+      expect(dbState.rawRowCalls).toBe(1)
+      expect(cacheState.updateCalls).toEqual([JULY])
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+
+  it("scans a month once when it is both null-count and accounting-stale", async () => {
+    // The queue unions both stale sources; the same month must not be scanned
+    // twice (or scheduled twice) just because it matches both predicates.
+    cacheState.nullMonths = [{ startMs: JUNE, endMs: JULY }]
+    cacheState.cachedMonths = {
+      [String(JUNE)]: cachedMonth(JUNE, { messageCount: null, sessionCount: null }),
+    }
+    dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
+    const h = makeHarness()
+    try {
+      await h.run()
+      h.timers[h.timers.length - 1]() // delayed onMount: enqueue + start
+      h.timers[h.timers.length - 1]() // June rebuild
+
+      expect(dbState.rawRowCalls).toBe(2) // July + one June scan
+      expect(cacheState.updateCalls).toEqual([JULY, JUNE])
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+
+  it("paints a stale day period derived from an unstamped period, then refreshes", async () => {
+    // Month itself is current, but one of its cached days predates the
+    // accounting model. A day view must paint that stale value and queue a
+    // rebuild instead of showing it as final.
+    cacheState.monthCache.set(
+      JULY,
+      cachedMonth(JULY, {
+        accountingVersion: ACCOUNTING_VERSION,
+        days: [cachedPeriod(TODAY, TODAY + 86_400_000, { inputTokens: 777_777, outputTokens: 0 })],
+      }),
+    )
+    dbState.rawRows = [monthRow("p", "m", 100, 50, 0)]
+    const h = makeHarness()
+    try {
+      await h.run()
+      await h.runCommand("usage.toggleMode") // month → week
+      await h.runCommand("usage.toggleMode") // week → day
+
+      // Capture the queued background refresh before re-rendering: the mocked
+      // render re-runs `onMount`, which schedules its own deferred load.
+      const refreshIndex = h.timerDelays.lastIndexOf(0)
+      const staleRender = h.getRender()
+      if (!staleRender) throw new Error("render callback was not captured")
+      expect(collectText(staleRender()).join("")).toContain("Total: 777,777 tokens")
+
+      h.timers[refreshIndex]() // background day rebuild
+      const freshRender = h.getRender()
+      if (!freshRender) throw new Error("render callback was not captured")
+      expect(collectText(freshRender()).join("")).toContain("Total: 150 tokens")
     } finally {
       h.close()
       h.restore()

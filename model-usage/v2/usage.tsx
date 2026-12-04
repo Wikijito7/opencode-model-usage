@@ -45,7 +45,7 @@ import { toggleSessionSort, clampScrollTop } from "../helpers/session-sort"
 import { SQLITE_DB_PATH, SQLITE_FALLBACK_NOTE, sqliteDbStatus, selectUsageBackend, openUsageDatabase } from "./backend"
 
 import { MS_PER_DAY, CACHE_TTL_MS, PREFETCH_DELAY_MS, type CachePeriod, getMonthCache, flushDiskSave, updateMonthCache, getCachedEarliestTs, setCachedEarliestTs, getCachedMonths, findNullCountMonths } from "../cache"
-import { type Granularity, type TrendsMode, buildHierarchy, computeUsageDataFromRows, findPreviousPeriodTotal, computeTrendSeries, modelCacheKey, prefetchTarget, resolveTrendsMode, usageDataTotalTokens } from "../usage-domain"
+import { type Granularity, type TrendsMode, buildHierarchy, computeUsageDataFromRows, findPreviousPeriodTotal, computeTrendSeries, modelCacheKey, prefetchTarget, resolveTrendsMode, usageDataBilledTokens, usageDataTotalTokens, findAccountingStaleMonths, isAccountingStale } from "../usage-domain"
 import { PLUGIN_NAME, PLUGIN_VERSION } from "../version"
 
 export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
@@ -240,10 +240,27 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
       // so their session/message counts are cached alongside the model data.
       const statsCache = new Map<string, PeriodStats>()
       const prefetching = new Set<string>()
+      // Background refreshes already in flight, keyed by modelCacheKey, so a
+      // stale closed month cannot queue duplicate DB scans on every repaint.
+      const refreshing = new Set<string>()
 
-      // One-at-a-time backfill queue: the null-count months must not all scan
-      // the DB in the same tick (each build is a raw-row read + a session
-      // scan). The queue drains sequentially across ticks.
+      /**
+       * Drop cached week/day views that fall inside a month that was just
+       * recomputed, so the next load rebuilds them from the fresh hierarchy
+       * instead of painting values derived from the stale (zero-filled) month.
+       */
+      function dropSubPeriodCache(monthStart: number, monthEnd: number) {
+        for (const key of [...modelCache.keys()]) {
+          if (!key.startsWith("week:") && !key.startsWith("day:")) continue
+          const ms = Number(key.slice(key.indexOf(":") + 1))
+          if (ms >= monthStart && ms < monthEnd) modelCache.delete(key)
+        }
+      }
+
+      // One-at-a-time backfill queue: stale months (missing counts and months
+      // aggregated by an older accounting model) must not all scan the DB in
+      // the same tick (each build is a raw-row read + a session scan). The
+      // queue drains sequentially across ticks.
       const backfillQueue: CachePeriod[] = []
       const backfillQueued = new Set<number>()
       let backfillRunning = false
@@ -287,6 +304,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         const sessionTimes = "error" in sessResult ? [] : sessResult
         const period = buildHierarchy(rowsResult, sessionTimes, monthStart, monthEnd)
         updateMonthCache(period)
+        dropSubPeriodCache(monthStart, monthEnd)
         const stats = resolvePeriodStats(monthStart, "month")
         if (stats) statsCache.set(modelCacheKey("month", monthStart), stats)
         return usageDataFromPeriod(period)
@@ -326,8 +344,8 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         return usage
       }
 
-      function buildAndCacheMonth(monthStart: number, monthEnd: number): boolean {
-        return buildMonthData(monthStart, monthEnd) !== null
+      function buildAndCacheMonth(monthStart: number, monthEnd: number): UsageData | null {
+        return buildMonthData(monthStart, monthEnd)
       }
 
       function runNextBackfill() {
@@ -339,9 +357,19 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
           backfillTimer = null
           try {
             if (cleanedUp || !db) return
-            if (buildAndCacheMonth(next.startMs, next.endMs)) {
+            const built = buildAndCacheMonth(next.startMs, next.endMs)
+            if (built) {
+              // Keep the in-memory view cache in sync so navigating to this
+              // month later paints the recomputed split without a DB hit, and
+              // refresh the visible frame if this month is the one on screen.
+              const monthKey = modelCacheKey("month", next.startMs)
+              modelCache.set(monthKey, built)
               const current = computeWindow()
               const gran = granularity()
+              if (gran === "month" && current.startMs === next.startMs) {
+                setViewState(built)
+                computeAndSetDiff(next.startMs, usageDataBilledTokens(built))
+              }
               const stats = resolvePeriodStats(current.startMs, gran) ?? statsCache.get(modelCacheKey(gran, current.startMs)) ?? null
               setPeriodStats(stats)
             }
@@ -354,11 +382,26 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         }, 0)
       }
 
-      function backfillNullCounts() {
+      /**
+       * Queue every cached month that needs a rebuild from raw rows.
+       *
+       * Covers two independent sources of stale closed-month data:
+       * - null/missing message+session counts (v4→v5 migration);
+       * - months aggregated by an older accounting model, including the
+       *   zero-filled ones a cache-version migration leaves behind. These are
+       *   never refreshed by the current-month TTL, so without this they keep
+       *   showing the old billed/cache split forever.
+       *
+       * Runs off the paint path (deferred caller + per-month setTimeout) and is
+       * deduped against the in-flight queue.
+       */
+      function backfillStaleMonths() {
         if (!db) return
         const nowMs = Date.now()
         const earliest = getCachedEarliestTs()
-        for (const month of findNullCountMonths(getCachedMonths())) {
+        const months = getCachedMonths()
+        const pending = [...findNullCountMonths(months), ...findAccountingStaleMonths(months)]
+        for (const month of pending) {
           if (backfillQueued.has(month.startMs)) continue
           // Future months have no data; months ending before the first usage
           // row cannot have counts either. Skipping them avoids pointless scans.
@@ -408,7 +451,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
           if (gran === "month") {
             setPeriodStats(resolvePeriodStats(startMs, gran))
           }
-          computeAndSetDiff(startMs, usageDataTotalTokens(usageData))
+          computeAndSetDiff(startMs, usageDataBilledTokens(usageData))
           if (!hasLoadedOnce()) setHasLoadedOnce(true)
           // Month prefetch is cheap and useful; week/day views intentionally
           // stay a single scan (no background `queryUsage` over the same rows).
@@ -430,17 +473,39 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         const fallbackData = usageResult
         modelCache.set(modelCacheKey(gran, startMs), fallbackData)
         setViewState(fallbackData)
-        computeAndSetDiff(startMs, usageDataTotalTokens(fallbackData))
+        computeAndSetDiff(startMs, usageDataBilledTokens(fallbackData))
         if (!hasLoadedOnce()) setHasLoadedOnce(true)
         if (gran === "month") schedulePrefetch(startMs, endMs, gran)
         scheduleOverflowCheck()
       }
 
       function refreshInBackground(startMs: number, endMs: number, gran: Granularity) {
+        const key = modelCacheKey(gran, startMs)
+        if (refreshing.has(key)) return
+        refreshing.add(key)
         setTimeout(() => {
+          refreshing.delete(key)
           if (cleanedUp || !db) return
           runQueryPipeline(startMs, endMs, gran, true)
         }, 0)
+      }
+
+      /** A week/day period is stale when either it or its parent month is. */
+      function periodIsAccountingStale(month: CachePeriod | undefined, period: CachePeriod): boolean {
+        return isAccountingStale(period) || (!!month && isAccountingStale(month))
+      }
+
+      /** Whether the cached period for the current view predates the accounting model. */
+      function cachedPeriodIsAccountingStale(startMs: number, gran: Granularity): boolean {
+        if (gran === "month") {
+          const cached = getMonthCache(startMs)
+          return !!cached && isAccountingStale(cached)
+        }
+        const monthStart = Date.UTC(new Date(startMs).getUTCFullYear(), new Date(startMs).getUTCMonth(), 1)
+        const month = getMonthCache(monthStart)
+        const list = gran === "week" ? month?.weeks : month?.days
+        const period = list?.find(p => p.startMs === startMs)
+        return !!period && periodIsAccountingStale(month, period)
       }
 
       function loadData(forceRefresh: boolean = false) {
@@ -455,9 +520,15 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
           const cachedModelData = modelCache.get(cacheKey)
           if (cachedModelData) {
             setViewState(cachedModelData)
-            const currentTotal = usageDataTotalTokens(cachedModelData)
+            const currentTotal = usageDataBilledTokens(cachedModelData)
             computeAndSetDiff(startMs, currentTotal)
             if (!hasLoadedOnce()) setHasLoadedOnce(true)
+            // The in-memory entry may have been seeded from a stale closed
+            // month (older accounting model). Don't block paint, but make sure
+            // a recompute is queued so the split self-heals.
+            if (cachedPeriodIsAccountingStale(startMs, gran)) {
+              refreshInBackground(startMs, endMs, gran)
+            }
             scheduleOverflowCheck()
             return
           }
@@ -468,15 +539,18 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
           if (fileCached) {
             const isCurrent = isCurrentMonth(startMs)
             const isStale = isCurrent && (Date.now() - fileCached.lastUpdated) >= CACHE_TTL_MS
+            const isAccountingOutdated = isAccountingStale(fileCached)
             const data = usageDataFromPeriod(fileCached)
             setViewState(data)
             modelCache.set(cacheKey, data)
 
-            const currentTotal = usageDataTotalTokens(data)
+            const currentTotal = usageDataBilledTokens(data)
             computeAndSetDiff(startMs, currentTotal)
 
             if (!hasLoadedOnce()) setHasLoadedOnce(true)
-            if (isStale) refreshInBackground(startMs, endMs, gran)
+            // Closed months keep their cached values until the background
+            // rescan lands; the paint above is already visible.
+            if (isStale || isAccountingOutdated) refreshInBackground(startMs, endMs, gran)
             scheduleOverflowCheck()
             return
           }
@@ -488,11 +562,12 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
           if (period) {
             const isCurrent = gran === "week" ? weekOffset() === 0 : dayOffset() === 0
             const isStale = isCurrent && (Date.now() - period.lastUpdated) >= CACHE_TTL_MS
+            const isAccountingOutdated = periodIsAccountingStale(monthCached, period)
             const data = usageDataFromPeriod(period)
             setViewState(data)
             modelCache.set(cacheKey, data)
 
-            const currentTotal = usageDataTotalTokens(data)
+            const currentTotal = usageDataBilledTokens(data)
             computeAndSetDiff(startMs, currentTotal)
 
             const periodMs = gran === "week" ? 7 * MS_PER_DAY : MS_PER_DAY
@@ -513,7 +588,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
             }
 
             if (!hasLoadedOnce()) setHasLoadedOnce(true)
-            if (isStale) refreshInBackground(startMs, endMs, gran)
+            if (isStale || isAccountingOutdated) refreshInBackground(startMs, endMs, gran)
             scheduleOverflowCheck()
             return
           }
@@ -542,7 +617,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         { key: "m",        cmd: "usage.toggleMode",  desc: "Mode" },
         { key: "o",        cmd: "usage.toggleSort",  desc: "Sort" },
         { key: "g",        cmd: "usage.trends",      desc: "Trends" },
-        { key: "l",        cmd: "usage.toggleTrendsLock", desc: "Lock trends" },
+        { key: "l",        cmd: "usage.toggleTrendsLock", desc: "Pin trends" },
         { key: "s",        cmd: "usage.toggleSessionView", desc: "Session View" },
         { key: "enter",    cmd: "usage.openSession",  desc: "Open Session" },
         { key: "e",        cmd: "usage.export",      desc: "Export" },
@@ -858,7 +933,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
               setMinWeekOffset(off.minWeekOffset)
               setMinDayOffset(off.minDayOffset)
             }
-            backfillNullCounts()
+            backfillStaleMonths()
           }, 0)
         })
         onCleanup(() => {
@@ -920,6 +995,16 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                   const data = viewState() as UsageData
                   const { models, totalInput, totalOutput, totalCacheRead, totalCacheWrite, totalReasoning, totalCost } = data
                   const sortedModels = sortModels(models, sortKey())
+                  // Primary "Total" is BILLED tokens only: billed input + output,
+                  // matching the sidebar's ↑ + ↓ lines. Folding cache reads in
+                  // inflated it by orders of magnitude (~310M cached read vs
+                  // ~11M billed here), so cache read/write and reasoning get
+                  // their own lines below.
+                  const billedTokens = usageDataBilledTokens(data)
+                  // Raw (cache-inclusive) total is kept for the token-share
+                  // denominator: per-model rows report raw token counts, so
+                  // their share % must use the same base. This is NOT shown as
+                  // the header Total.
                   const totalTokens = usageDataTotalTokens(data)
                   const moneySort = sortKey() === "cost" || sortKey() === "price"
                   const shareTotal = moneySort ? totalCost : totalTokens
@@ -929,7 +1014,10 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
 
                   const summary = (
                     <>
-                      <text fg={fg}>Total: {fmt(totalTokens)} tokens{hasCost ? ` (${fmtCost(totalCost)})` : ""}{(() => {
+                      {/* Token Total is billed; the $ figure stays the provider-
+                          reported cost, which includes cache-price weighting.
+                          The two intentionally use different bases. */}
+                      <text fg={fg}>Total: {fmt(billedTokens)} tokens{hasCost ? ` (${fmtCost(totalCost)})` : ""}{(() => {
                         const d = diffInfo()
                         if (d.text === "\u2014") return ""
                         return `  ${d.arrow} ${d.text}`
@@ -939,6 +1027,10 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                       <text fg={muted}>  {"\u270e"} Cache write:  {fmt(totalCacheWrite ?? 0)} tokens</text>
                       <text fg={muted}>  {"\u2726"} Reasoning:    {fmt(totalReasoning ?? 0)} tokens</text>
                       <text fg={muted}>  {"\u2193"} Output:       {fmt(totalOutput)} tokens</text>
+                      {/* Secondary reconciliation line: per-model rows report
+                          raw (cache-inclusive) counts, so this is the total
+                          they sum to. The primary Total above stays billed. */}
+                      <text fg={muted}>  {"\u03a3"} Total incl. cache: {fmt(totalTokens)} tokens</text>
                       {totalTokens > 0 && !hasCost && (
                         // OpenCode v2 stores the endpoint-reported cost and
                         // treats a reported zero as authoritative, so
@@ -972,7 +1064,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                         <text> </text>
                         <box flexDirection="row" gap={1}>
                           <text fg={fg}><b>Trends</b></text>
-                          <text fg={muted}>· {windowDesc} · {trendsMode() === "follow" ? "following now" : "locked to period"}</text>
+                          <text fg={muted}>· {windowDesc} · {trendsMode() === "follow" ? "Live" : "Pinned to viewed period"}</text>
                         </box>
                         <text> </text>
                         {series.values.map((v, i) => {
@@ -1079,6 +1171,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         }
         backfillQueue.length = 0
         backfillQueued.clear()
+        refreshing.clear()
         if (cleanupKeyLayer) {
           try { cleanupKeyLayer() } catch { /* ignore */ }
           cleanupKeyLayer = null

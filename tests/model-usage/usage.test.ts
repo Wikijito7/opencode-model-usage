@@ -9,8 +9,14 @@ import {
   resolveTrendsMode,
   resolveTrendAnchor,
   DEFAULT_TRENDS_MODE,
+  usageDataBilledTokens,
   usageDataTotalTokens,
+  periodBilledTokens,
   periodTotalTokens,
+  findPreviousPeriodTotal,
+  ACCOUNTING_VERSION,
+  isAccountingStale,
+  findAccountingStaleMonths,
 } from "@model-usage/usage-domain"
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────────
@@ -354,6 +360,118 @@ describe("buildHierarchy counts", () => {
       expect(day.messageCount).toBe(0)
       expect(day.sessionCount).toBe(0)
     }
+  })
+})
+
+// ─── Suite 2c: accounting version stamp ──────────────────────────────────────
+//
+// `CACHE_VERSION` only describes the JSON shape. A month recomputed under the
+// current token-accounting model must carry `ACCOUNTING_VERSION` on the month,
+// its weeks and its days; otherwise the dialog cannot tell it apart from a
+// migrated zero-filled month and will re-scan it forever.
+
+describe("buildHierarchy accounting stamp", () => {
+  it("stamps every month, week, and day produced from raw rows", () => {
+    const rows: RawUsageRow[] = [
+      makeRow({ time_created: REF_MID_MONTH, provider_id: "p", model_id: "m" }),
+    ]
+    const result = buildHierarchy(rows, [], REF_MONTH_START, REF_MONTH_END)
+
+    expect(result.accountingVersion).toBe(ACCOUNTING_VERSION)
+    expect(result.weeks.length).toBeGreaterThan(0)
+    expect(result.days.length).toBeGreaterThan(0)
+    for (const week of result.weeks) {
+      expect(week.accountingVersion).toBe(ACCOUNTING_VERSION)
+    }
+    for (const day of result.days) {
+      expect(day.accountingVersion).toBe(ACCOUNTING_VERSION)
+    }
+  })
+
+  it("stamps zero-filled days when the month has no rows", () => {
+    const result = buildHierarchy([], [], REF_MONTH_START, REF_MONTH_END)
+
+    expect(result.accountingVersion).toBe(ACCOUNTING_VERSION)
+    // July has 31 generated days; all must be stamped, not only days with rows.
+    expect(result.days).toHaveLength(31)
+    for (const day of result.days) {
+      expect(day.accountingVersion).toBe(ACCOUNTING_VERSION)
+    }
+    expect(result.weeks.every(w => w.accountingVersion === ACCOUNTING_VERSION)).toBe(true)
+  })
+})
+
+// ─── Suite 2d: isAccountingStale / findAccountingStaleMonths ──────────────────
+//
+// The dialog uses these to enqueue a background rebuild of closed months.
+// Missing stamps (migrated/serialized by an older plugin) and older versions
+// must both be treated as stale; only the current version is trusted.
+
+describe("isAccountingStale", () => {
+  it("accepts a period stamped with the current accounting version", () => {
+    expect(isAccountingStale({ accountingVersion: ACCOUNTING_VERSION })).toBe(false)
+  })
+
+  it("rejects a period with no stamp", () => {
+    expect(isAccountingStale({})).toBe(true)
+    expect(isAccountingStale({ accountingVersion: undefined })).toBe(true)
+  })
+
+  it("rejects an older or bumped accounting version", () => {
+    expect(isAccountingStale({ accountingVersion: ACCOUNTING_VERSION - 1 })).toBe(true)
+    expect(isAccountingStale({ accountingVersion: 0 })).toBe(true)
+    expect(isAccountingStale({ accountingVersion: ACCOUNTING_VERSION + 1 })).toBe(true)
+  })
+})
+
+describe("findAccountingStaleMonths", () => {
+  function makeMonth(startMs: number, patch: Partial<CachePeriod> = {}): CachePeriod {
+    return {
+      startMs,
+      endMs: Date.UTC(new Date(startMs).getUTCFullYear(), new Date(startMs).getUTCMonth() + 1, 1),
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalCost: 0.01,
+      messageCount: 10,
+      sessionCount: 2,
+      change: null,
+      lastUpdated: 0,
+      weeks: null,
+      days: null,
+      models: null,
+      ...patch,
+    }
+  }
+
+  it("returns only months aggregated by an older accounting model", () => {
+    const current = makeMonth(Date.UTC(2026, 6, 1), { accountingVersion: ACCOUNTING_VERSION })
+    const unstamped = makeMonth(Date.UTC(2026, 5, 1))
+    const old = makeMonth(Date.UTC(2026, 4, 1), { accountingVersion: ACCOUNTING_VERSION - 1 })
+
+    const result = findAccountingStaleMonths({ current, unstamped, old })
+
+    expect(result).toEqual([unstamped, old])
+  })
+
+  it("returns nothing when every month carries the current stamp", () => {
+    expect(
+      findAccountingStaleMonths({
+        a: makeMonth(Date.UTC(2026, 0, 1), { accountingVersion: ACCOUNTING_VERSION }),
+        b: makeMonth(Date.UTC(2026, 1, 1), { accountingVersion: ACCOUNTING_VERSION }),
+      }),
+    ).toEqual([])
+  })
+
+  it("skips falsy entries instead of throwing", () => {
+    const stale = makeMonth(Date.UTC(2026, 0, 1))
+    const months = {
+      stale,
+      broken: undefined as unknown as CachePeriod,
+    }
+    expect(findAccountingStaleMonths(months)).toEqual([stale])
   })
 })
 
@@ -1166,6 +1284,151 @@ describe("trends follow/lock configuration", () => {
       cacheReadTokens: 30,
       cacheWriteTokens: 20,
     })).toBe(200)
+  })
+})
+
+// ─── Suite 8b: billed vs raw token accounting ────────────────────────────────
+//
+// The usage dialog's primary "Total" is billed (input + output). Cache reads
+// bill at a different rate and dwarf billed input on real data, so folding them
+// into the header made it read hundreds of millions of tokens too large. The
+// raw cache-inclusive total remains the per-model share denominator and the
+// secondary "Σ Total incl. cache" line.
+
+describe("billed token accounting", () => {
+  it("usageDataBilledTokens is billed input + output, excluding cache and reasoning", () => {
+    expect(usageDataBilledTokens({
+      totalInput: 100,
+      totalOutput: 50,
+    })).toBe(150)
+
+    // Cache read/write and reasoning are present on the full UsageData object,
+    // but the pick intentionally ignores them.
+    const full: Parameters<typeof usageDataBilledTokens>[0] & {
+      totalCacheRead: number
+      totalCacheWrite: number
+      totalReasoning: number
+    } = {
+      totalInput: 100,
+      totalOutput: 50,
+      totalCacheRead: 300,
+      totalCacheWrite: 20,
+      totalReasoning: 10,
+    }
+    expect(usageDataBilledTokens(full)).toBe(150)
+  })
+
+  it("usageDataBilledTokens treats missing totals as zero", () => {
+    expect(usageDataBilledTokens({
+      totalInput: undefined as unknown as number,
+      totalOutput: undefined as unknown as number,
+    })).toBe(0)
+  })
+
+  it("periodBilledTokens is input + output, excluding cache read/write", () => {
+    expect(periodBilledTokens({
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 300,
+      cacheWriteTokens: 20,
+    })).toBe(150)
+  })
+
+  it("billed and raw totals differ exactly by cache read + write", () => {
+    const sample = {
+      totalInput: 11_000_000,
+      totalOutput: 800_000,
+      totalCacheRead: 310_000_000,
+      totalCacheWrite: 2_000_000,
+    }
+    expect(usageDataBilledTokens(sample)).toBe(11_800_000)
+    expect(usageDataTotalTokens(sample)).toBe(323_800_000)
+    expect(usageDataTotalTokens(sample) - usageDataBilledTokens(sample)).toBe(
+      sample.totalCacheRead + sample.totalCacheWrite,
+    )
+  })
+})
+
+// ─── Suite 8c: findPreviousPeriodTotal (billed period-over-period diff) ───────
+//
+// The dialog compares the current billed "Total" against the previous period.
+// The previous value must use the same billed basis; otherwise a cache-heavy
+// month would show a misleading spike/drop.
+
+describe("findPreviousPeriodTotal", () => {
+  function makePeriod(startMs: number, patch: Partial<CachePeriod> = {}): CachePeriod {
+    return {
+      startMs,
+      endMs: Date.UTC(new Date(startMs).getUTCFullYear(), new Date(startMs).getUTCMonth() + 1, 1),
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalCost: 0,
+      messageCount: 0,
+      sessionCount: 0,
+      change: null,
+      lastUpdated: 0,
+      weeks: null,
+      days: null,
+      models: null,
+      ...patch,
+    }
+  }
+
+  it("uses billed input + output for a previous month, not the cache-inflated total", () => {
+    const prevStart = Date.UTC(2011, 0, 1)
+    const start = Date.UTC(2011, 1, 1)
+    const cached = makePeriod(prevStart, {
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 900,
+      cacheWriteTokens: 40,
+    })
+    const getCachedMonth = (ms: number) => (ms === prevStart ? cached : undefined)
+
+    // Raw total would be 1,090; billed is 150.
+    expect(findPreviousPeriodTotal(start, "month", getCachedMonth)).toBe(150)
+  })
+
+  it("uses billed totals for a previous week from the current month's weeks", () => {
+    const monthStart = Date.UTC(2026, 6, 1)
+    const start = Date.UTC(2026, 6, 15)
+    const prevStart = Date.UTC(2026, 6, 8)
+    const month = makePeriod(monthStart, {
+      weeks: [makePeriod(prevStart, {
+        inputTokens: 100,
+        outputTokens: 50,
+        cacheReadTokens: 700,
+        cacheWriteTokens: 30,
+      })],
+    })
+    const getCachedMonth = (ms: number) => (ms === monthStart ? month : undefined)
+
+    expect(findPreviousPeriodTotal(start, "week", getCachedMonth)).toBe(150)
+  })
+
+  it("falls back to the previous month's days and still uses billed totals", () => {
+    const start = Date.UTC(2026, 6, 1) // July 1
+    const prevStart = Date.UTC(2026, 5, 30) // June 30
+    const prevMonthStart = Date.UTC(2026, 5, 1)
+    const prevMonth = makePeriod(prevMonthStart, {
+      days: [makePeriod(prevStart, {
+        inputTokens: 20,
+        outputTokens: 5,
+        cacheReadTokens: 1000,
+      })],
+    })
+    const getCachedMonth = (ms: number) => (ms === prevMonthStart ? prevMonth : undefined)
+
+    expect(findPreviousPeriodTotal(start, "day", getCachedMonth)).toBe(25)
+  })
+
+  it("returns null when the previous period is not cached", () => {
+    expect(findPreviousPeriodTotal(Date.UTC(2026, 6, 15), "month", () => undefined)).toBeNull()
+    expect(findPreviousPeriodTotal(Date.UTC(2026, 6, 15), "week", () => undefined)).toBeNull()
+    expect(findPreviousPeriodTotal(Date.UTC(2026, 6, 15), "day", () => undefined)).toBeNull()
   })
 })
 

@@ -4,12 +4,90 @@ import { MAX_MODELS, type DailyTotal, type RawUsageRow } from "./db"
 import { type CachePeriod, MS_PER_DAY, getPrevMonthStartMs } from "./cache"
 import { modelTokenTotal } from "./helpers/models"
 
-/** Raw token total for a usage aggregate: input + output + cache read + write. */
+// ─── Cache accounting model ─────────────────────────────────────────────────
+
+/**
+ * Version of the token-accounting model used to aggregate a month.
+ *
+ * `CACHE_VERSION` only says which JSON shape the cache file has; it cannot tell
+ * a month that was *recomputed* under the current accounting model (billed
+ * input vs cache read/write split) from one that was merely zero-filled during
+ * a migration. {@link buildHierarchy} stamps every period it produces with this
+ * value, so a month whose `accountingVersion` is missing (or lower) is known to
+ * be stale and must be rebuilt from raw rows instead of being trusted as
+ * closed historical data.
+ *
+ * Bump it whenever aggregation semantics change (e.g. moving "Total" from
+ * cache-inclusive to billed input + output); closed months then re-scan once
+ * each in the background.
+ */
+export const ACCOUNTING_VERSION = 1
+
+/**
+ * Whether a cached period was aggregated with the current accounting model.
+ *
+ * A period without `accountingVersion` was written by a plugin version that
+ * either lacked the field or only zero-filled it during a cache migration, so
+ * its billed/cache split cannot be trusted. Periods stamped with a lower
+ * version are stale for the same reason.
+ */
+export function isAccountingStale(period: Pick<CachePeriod, "accountingVersion">): boolean {
+  return (period.accountingVersion ?? 0) !== ACCOUNTING_VERSION
+}
+
+/**
+ * Months whose aggregated tokens were produced by an older accounting model.
+ *
+ * These are typically closed months: they are never refreshed by the
+ * current-month TTL, so without an explicit rescan they keep showing their old
+ * (or zero-filled) billed/cache split forever. The usage dialog drains them
+ * through the same sequential background backfill queue used for null-count
+ * months.
+ */
+export function findAccountingStaleMonths(months: Record<string, CachePeriod>): CachePeriod[] {
+  const result: CachePeriod[] = []
+  for (const key of Object.keys(months)) {
+    const month = months[key]
+    if (month && isAccountingStale(month)) {
+      result.push(month)
+    }
+  }
+  return result
+}
+
+/**
+ * Billed token total: non-cached (billed) input + output.
+ *
+ * This is the primary "Total" the usage dialog renders, matching the sidebar's
+ * `↑` (billed input) + `↓` (output) lines. Cache reads bill at a different rate
+ * and their sum dwarfs the billed input (hundreds of millions vs a few
+ * million), so they are shown on their own line instead of being folded in.
+ * Reasoning is reported separately too: on most providers it is a subset of
+ * output, so adding it would double count.
+ */
+export function usageDataBilledTokens(usage: Pick<UsageData, "totalInput" | "totalOutput">): number {
+  return (usage.totalInput ?? 0) + (usage.totalOutput ?? 0)
+}
+
+/**
+ * Billed token total for a cached period: input + output. See
+ * {@link usageDataBilledTokens} for why cache and reasoning stay separate.
+ */
+export function periodBilledTokens(period: Pick<CachePeriod, "inputTokens" | "outputTokens">): number {
+  return (period.inputTokens ?? 0) + (period.outputTokens ?? 0)
+}
+
+/**
+ * Raw (cache-inclusive) token total: input + output + cache read + write.
+ *
+ * Kept for token-share denominators, exports and other raw-volume views. NOT
+ * the dialog's primary "Total" — use {@link usageDataBilledTokens} for that.
+ */
 export function usageDataTotalTokens(usage: Pick<UsageData, "totalInput" | "totalOutput" | "totalCacheRead" | "totalCacheWrite">): number {
   return (usage.totalInput ?? 0) + (usage.totalOutput ?? 0) + (usage.totalCacheRead ?? 0) + (usage.totalCacheWrite ?? 0)
 }
 
-/** Raw token total for a cached period: input + output + cache read + write. */
+/** Raw (cache-inclusive) token total for a cached period. See {@link usageDataTotalTokens}. */
 export function periodTotalTokens(period: Pick<CachePeriod, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">): number {
   return (period.inputTokens ?? 0) + (period.outputTokens ?? 0) + (period.cacheReadTokens ?? 0) + (period.cacheWriteTokens ?? 0)
 }
@@ -41,6 +119,16 @@ export function prefetchTarget(
 
 // ─── Aggregation ────────────────────────────────────────────────────────────
 
+/**
+ * Aggregate raw assistant rows into per-model usage and window totals.
+ *
+ * `totalInput` is billed (non-cached) input and `totalOutput` is output; the
+ * dialog's primary "Total" is their sum (see {@link usageDataBilledTokens}).
+ * Cache read/write and reasoning are accumulated separately because they bill
+ * differently / overlap output, so they must never be folded into that total.
+ * `totalCost` remains the provider-reported cost, which does include cache-price
+ * weighting.
+ */
 export function computeUsageDataFromRows(rows: RawUsageRow[]): UsageData {
   const modelMap = new Map<string, ModelUsage>()
 
@@ -158,6 +246,7 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
         cacheWriteTokens: 0,
         reasoningTokens: 0,
         totalCost: 0,
+        accountingVersion: ACCOUNTING_VERSION,
         messageCount: 0,
         sessionCount: sessionCounts.get(dayMs) ?? 0,
         change: null,
@@ -208,6 +297,7 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
         cacheWriteTokens: 0,
         reasoningTokens: 0,
         totalCost: 0,
+        accountingVersion: ACCOUNTING_VERSION,
         messageCount: 0,
         sessionCount: sessionCounts.get(dayMs) ?? 0,
         change: null,
@@ -278,6 +368,7 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
       cacheWriteTokens,
       reasoningTokens,
       totalCost,
+      accountingVersion: ACCOUNTING_VERSION,
       messageCount,
       sessionCount,
       change,
@@ -326,6 +417,7 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
     cacheWriteTokens: totalCacheWrite,
     reasoningTokens: totalReasoning,
     totalCost: totalCostW,
+    accountingVersion: ACCOUNTING_VERSION,
     messageCount: totalMessageCount,
     sessionCount: totalSessionCount,
     change: null,
@@ -338,6 +430,12 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
 
 // ─── Previous-period lookup ─────────────────────────────────────────────────
 
+/**
+ * Billed token total for the period immediately before `startMs`, or `null`
+ * when that period is not cached. Uses the same billed metric the dialog shows
+ * as "Total" (input + output) so the period-over-period diff is computed on a
+ * like-for-like basis instead of comparing billed against cache-inflated totals.
+ */
 export function findPreviousPeriodTotal(
   startMs: number,
   gran: Granularity,
@@ -349,7 +447,7 @@ export function findPreviousPeriodTotal(
     const prevStartMs = getPrevMonthStartMs(startMs)
     const prevCached = getCachedMonth(prevStartMs)
     if (prevCached) {
-      previousTotal = periodTotalTokens(prevCached)
+      previousTotal = periodBilledTokens(prevCached)
     }
   } else {
     const periodMs = gran === "week" ? 7 * MS_PER_DAY : MS_PER_DAY
@@ -361,7 +459,7 @@ export function findPreviousPeriodTotal(
     const currList = currCached?.[periodField]
     const prevPeriod = currList?.find((p: CachePeriod) => p.startMs === prevStartMs)
     if (prevPeriod) {
-      previousTotal = periodTotalTokens(prevPeriod)
+      previousTotal = periodBilledTokens(prevPeriod)
     }
 
     if (previousTotal === null) {
@@ -370,7 +468,7 @@ export function findPreviousPeriodTotal(
       const prevList = prevCached?.[periodField]
       const prevP = prevList?.find((p: CachePeriod) => p.startMs === prevStartMs)
       if (prevP) {
-        previousTotal = periodTotalTokens(prevP)
+        previousTotal = periodBilledTokens(prevP)
       }
     }
   }
