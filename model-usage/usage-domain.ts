@@ -2,6 +2,95 @@ import { getWeekMonday } from "./helpers/dates"
 import type { UsageData, ModelUsage } from "./types"
 import { MAX_MODELS, type DailyTotal, type RawUsageRow } from "./db"
 import { type CachePeriod, MS_PER_DAY, getPrevMonthStartMs } from "./cache"
+import { modelTokenTotal } from "./helpers/models"
+
+// ─── Cache accounting model ─────────────────────────────────────────────────
+
+/**
+ * Version of the token-accounting model used to aggregate a month.
+ *
+ * `CACHE_VERSION` only says which JSON shape the cache file has; it cannot tell
+ * a month that was *recomputed* under the current accounting model (billed
+ * input vs cache read/write split) from one that was merely zero-filled during
+ * a migration. {@link buildHierarchy} stamps every period it produces with this
+ * value, so a month whose `accountingVersion` is missing (or lower) is known to
+ * be stale and must be rebuilt from raw rows instead of being trusted as
+ * closed historical data.
+ *
+ * Bump it whenever aggregation semantics change (e.g. moving "Total" from
+ * cache-inclusive to billed input + output); closed months then re-scan once
+ * each in the background.
+ */
+export const ACCOUNTING_VERSION = 1
+
+/**
+ * Whether a cached period was aggregated with the current accounting model.
+ *
+ * A period without `accountingVersion` was written by a plugin version that
+ * either lacked the field or only zero-filled it during a cache migration, so
+ * its billed/cache split cannot be trusted. Periods stamped with a lower
+ * version are stale for the same reason.
+ */
+export function isAccountingStale(period: Pick<CachePeriod, "accountingVersion">): boolean {
+  return (period.accountingVersion ?? 0) !== ACCOUNTING_VERSION
+}
+
+/**
+ * Months whose aggregated tokens were produced by an older accounting model.
+ *
+ * These are typically closed months: they are never refreshed by the
+ * current-month TTL, so without an explicit rescan they keep showing their old
+ * (or zero-filled) billed/cache split forever. The usage dialog drains them
+ * through the same sequential background backfill queue used for null-count
+ * months.
+ */
+export function findAccountingStaleMonths(months: Record<string, CachePeriod>): CachePeriod[] {
+  const result: CachePeriod[] = []
+  for (const key of Object.keys(months)) {
+    const month = months[key]
+    if (month && isAccountingStale(month)) {
+      result.push(month)
+    }
+  }
+  return result
+}
+
+/**
+ * Billed token total: non-cached (billed) input + output.
+ *
+ * This is the primary "Total" the usage dialog renders, matching the sidebar's
+ * `↑` (billed input) + `↓` (output) lines. Cache reads bill at a different rate
+ * and their sum dwarfs the billed input (hundreds of millions vs a few
+ * million), so they are shown on their own line instead of being folded in.
+ * Reasoning is reported separately too: on most providers it is a subset of
+ * output, so adding it would double count.
+ */
+export function usageDataBilledTokens(usage: Pick<UsageData, "totalInput" | "totalOutput">): number {
+  return (usage.totalInput ?? 0) + (usage.totalOutput ?? 0)
+}
+
+/**
+ * Billed token total for a cached period: input + output. See
+ * {@link usageDataBilledTokens} for why cache and reasoning stay separate.
+ */
+export function periodBilledTokens(period: Pick<CachePeriod, "inputTokens" | "outputTokens">): number {
+  return (period.inputTokens ?? 0) + (period.outputTokens ?? 0)
+}
+
+/**
+ * Raw (cache-inclusive) token total: input + output + cache read + write.
+ *
+ * Kept for token-share denominators, exports and other raw-volume views. NOT
+ * the dialog's primary "Total" — use {@link usageDataBilledTokens} for that.
+ */
+export function usageDataTotalTokens(usage: Pick<UsageData, "totalInput" | "totalOutput" | "totalCacheRead" | "totalCacheWrite">): number {
+  return (usage.totalInput ?? 0) + (usage.totalOutput ?? 0) + (usage.totalCacheRead ?? 0) + (usage.totalCacheWrite ?? 0)
+}
+
+/** Raw (cache-inclusive) token total for a cached period. See {@link usageDataTotalTokens}. */
+export function periodTotalTokens(period: Pick<CachePeriod, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">): number {
+  return (period.inputTokens ?? 0) + (period.outputTokens ?? 0) + (period.cacheReadTokens ?? 0) + (period.cacheWriteTokens ?? 0)
+}
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -30,44 +119,114 @@ export function prefetchTarget(
 
 // ─── Aggregation ────────────────────────────────────────────────────────────
 
+/**
+ * Aggregate raw assistant rows into per-model usage and window totals.
+ *
+ * `totalInput` is billed (non-cached) input and `totalOutput` is output; the
+ * dialog's primary "Total" is their sum (see {@link usageDataBilledTokens}).
+ * Cache read/write and reasoning are accumulated separately because they bill
+ * differently / overlap output, so they must never be folded into that total.
+ * `totalCost` remains the provider-reported cost, which does include cache-price
+ * weighting.
+ */
 export function computeUsageDataFromRows(rows: RawUsageRow[]): UsageData {
   const modelMap = new Map<string, ModelUsage>()
 
+  let totalInput = 0
+  let totalOutput = 0
+  let totalCacheRead = 0
+  let totalCacheWrite = 0
+  let totalReasoning = 0
+  let totalCost = 0
+
   for (const row of rows) {
+    const input = Math.max(0, row.input_tokens ?? 0)
+    const output = Math.max(0, row.output_tokens ?? 0)
+    const cacheRead = Math.max(0, row.cache_read_tokens ?? 0)
+    const cacheWrite = Math.max(0, row.cache_write_tokens ?? 0)
+    const reasoning = Math.max(0, row.reasoning_tokens ?? 0)
+    const cost = Math.max(0, row.cost ?? 0)
+
+    // Totals include every row, even one without a resolved provider/model.
+    totalInput += input
+    totalOutput += output
+    totalCacheRead += cacheRead
+    totalCacheWrite += cacheWrite
+    totalReasoning += reasoning
+    totalCost += cost
+
     if (!row.provider_id || !row.model_id) continue
     const key = `${row.provider_id}/${row.model_id}`
     let existing = modelMap.get(key)
     if (!existing) {
-      existing = { providerID: row.provider_id, modelID: row.model_id, totalCost: 0, totalInput: 0, totalOutput: 0 }
+      existing = {
+        providerID: row.provider_id,
+        modelID: row.model_id,
+        totalCost: 0,
+        totalInput: 0,
+        totalOutput: 0,
+        totalCacheRead: 0,
+        totalCacheWrite: 0,
+        totalReasoning: 0,
+      }
       modelMap.set(key, existing)
     }
-    existing.totalCost += Math.max(0, row.cost ?? 0)
-    existing.totalInput += Math.max(0, row.input_tokens ?? 0)
-    existing.totalOutput += Math.max(0, row.output_tokens ?? 0)
+    existing.totalCost += cost
+    existing.totalInput += input
+    existing.totalOutput += output
+    existing.totalCacheRead += cacheRead
+    existing.totalCacheWrite += cacheWrite
+    existing.totalReasoning += reasoning
   }
 
-  const sorted = [...modelMap.values()]
-    .sort((a, b) => (b.totalInput + b.totalOutput) - (a.totalInput + a.totalOutput))
+  // Sort/limit only the DISPLAY list; totals above already cover every model.
+  const models = [...modelMap.values()]
+    .sort((a, b) => modelTokenTotal(b) - modelTokenTotal(a))
     .slice(0, MAX_MODELS)
 
-  let totalInput = 0
-  let totalOutput = 0
-  let totalCost = 0
-  for (const m of sorted) {
-    totalInput += m.totalInput
-    totalOutput += m.totalOutput
-    totalCost += m.totalCost
+  return {
+    models,
+    totalInput,
+    totalOutput,
+    totalCacheRead,
+    totalCacheWrite,
+    totalReasoning,
+    totalCost,
   }
-
-  return { models: sorted, totalInput, totalOutput, totalCost }
 }
 
 // ─── Hierarchy builder ──────────────────────────────────────────────────────
 
+/** Add one raw assistant row into a provider/model aggregate map. */
+function addModelUsage(map: Map<string, ModelUsage>, row: RawUsageRow): void {
+  if (!row.provider_id || !row.model_id) return
+  const key = `${row.provider_id}/${row.model_id}`
+  let entry = map.get(key)
+  if (!entry) {
+    entry = {
+      providerID: row.provider_id,
+      modelID: row.model_id,
+      totalCost: 0,
+      totalInput: 0,
+      totalOutput: 0,
+      totalCacheRead: 0,
+      totalCacheWrite: 0,
+      totalReasoning: 0,
+    }
+    map.set(key, entry)
+  }
+  entry.totalCost += Math.max(0, row.cost ?? 0)
+  entry.totalInput += Math.max(0, row.input_tokens ?? 0)
+  entry.totalOutput += Math.max(0, row.output_tokens ?? 0)
+  entry.totalCacheRead += Math.max(0, row.cache_read_tokens ?? 0)
+  entry.totalCacheWrite += Math.max(0, row.cache_write_tokens ?? 0)
+  entry.totalReasoning += Math.max(0, row.reasoning_tokens ?? 0)
+}
+
 export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], monthStartMs: number, monthEndMs: number): CachePeriod {
   const dayMap = new Map<number, CachePeriod>()
-  const dayModels = new Map<number, Map<string, { providerID: string; modelID: string; totalCost: number; totalInput: number; totalOutput: number }>>()
-  const weekModels = new Map<number, Map<string, { providerID: string; modelID: string; totalCost: number; totalInput: number; totalOutput: number }>>()
+  const dayModels = new Map<number, Map<string, ModelUsage>>()
+  const weekModels = new Map<number, Map<string, ModelUsage>>()
   // Root-session counts per day (bucketed the same way as day rows).
   const sessionCounts = new Map<number, number>()
   for (const t of rootSessionTimes) {
@@ -83,7 +242,11 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
         endMs: dayMs + MS_PER_DAY,
         inputTokens: 0,
         outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
         totalCost: 0,
+        accountingVersion: ACCOUNTING_VERSION,
         messageCount: 0,
         sessionCount: sessionCounts.get(dayMs) ?? 0,
         change: null,
@@ -94,9 +257,12 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
       }
       dayMap.set(dayMs, day)
     }
-    day.inputTokens += row.input_tokens
-    day.outputTokens += row.output_tokens
-    day.totalCost += row.cost
+    day.inputTokens += row.input_tokens ?? 0
+    day.outputTokens += row.output_tokens ?? 0
+    day.cacheReadTokens = (day.cacheReadTokens ?? 0) + (row.cache_read_tokens ?? 0)
+    day.cacheWriteTokens = (day.cacheWriteTokens ?? 0) + (row.cache_write_tokens ?? 0)
+    day.reasoningTokens = (day.reasoningTokens ?? 0) + (row.reasoning_tokens ?? 0)
+    day.totalCost += row.cost ?? 0
     day.messageCount += 1
 
     if (row.provider_id && row.model_id) {
@@ -105,27 +271,14 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
         dm = new Map()
         dayModels.set(dayMs, dm)
       }
-      const mk = `${row.provider_id}/${row.model_id}`
-      let me = dm.get(mk)
-      if (!me) {
-        me = { providerID: row.provider_id, modelID: row.model_id, totalCost: 0, totalInput: 0, totalOutput: 0 }
-        dm.set(mk, me)
-      }
-      me.totalCost += Math.max(0, row.cost ?? 0)
-      me.totalInput += Math.max(0, row.input_tokens ?? 0)
-      me.totalOutput += Math.max(0, row.output_tokens ?? 0)
+      addModelUsage(dm, row)
     }
 
     if (row.provider_id && row.model_id) {
       const wm = getWeekMonday(new Date(row.time_created)).getTime()
       let wmap = weekModels.get(wm)
       if (!wmap) { wmap = new Map(); weekModels.set(wm, wmap) }
-      const mk = `${row.provider_id}/${row.model_id}`
-      let me = wmap.get(mk)
-      if (!me) { me = { providerID: row.provider_id, modelID: row.model_id, totalCost: 0, totalInput: 0, totalOutput: 0 }; wmap.set(mk, me) }
-      me.totalCost += Math.max(0, row.cost ?? 0)
-      me.totalInput += Math.max(0, row.input_tokens ?? 0)
-      me.totalOutput += Math.max(0, row.output_tokens ?? 0)
+      addModelUsage(wmap, row)
     }
   }
 
@@ -140,7 +293,11 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
         endMs: dayMs + MS_PER_DAY,
         inputTokens: 0,
         outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
         totalCost: 0,
+        accountingVersion: ACCOUNTING_VERSION,
         messageCount: 0,
         sessionCount: sessionCounts.get(dayMs) ?? 0,
         change: null,
@@ -157,7 +314,7 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
     const dm = dayModels.get(day.startMs)
     if (dm) {
       day.models = [...dm.values()]
-        .sort((a, b) => (b.totalInput + b.totalOutput) - (a.totalInput + a.totalOutput))
+        .sort((a, b) => modelTokenTotal(b) - modelTokenTotal(a))
         .slice(0, MAX_MODELS)
     } else {
       day.models = []
@@ -180,6 +337,9 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
     const w = weekMap.get(wk)!
     const inputTokens = w.days.reduce((s, d) => s + d.inputTokens, 0)
     const outputTokens = w.days.reduce((s, d) => s + d.outputTokens, 0)
+    const cacheReadTokens = w.days.reduce((s, d) => s + (d.cacheReadTokens ?? 0), 0)
+    const cacheWriteTokens = w.days.reduce((s, d) => s + (d.cacheWriteTokens ?? 0), 0)
+    const reasoningTokens = w.days.reduce((s, d) => s + (d.reasoningTokens ?? 0), 0)
     const totalCost = w.days.reduce((s, d) => s + d.totalCost, 0)
     const messageCount = w.days.reduce((s, d) => s + (d.messageCount ?? 0), 0)
     const sessionCount = w.days.reduce((s, d) => s + (d.sessionCount ?? 0), 0)
@@ -187,8 +347,8 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
     let change: number | null = null
     if (i > 0) {
       const prev = weekMap.get(sortedWeekKeys[i - 1])!
-      const prevTotal = prev.days.reduce((s, d) => s + d.inputTokens + d.outputTokens, 0)
-      const currTotal = inputTokens + outputTokens
+      const prevTotal = prev.days.reduce((s, d) => s + periodTotalTokens(d), 0)
+      const currTotal = periodTotalTokens({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens })
       if (prevTotal > 0) {
         change = Math.round(((currTotal - prevTotal) / prevTotal) * 100)
       }
@@ -196,7 +356,7 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
 
     const wmap = weekModels.get(wk)
     const weekModelArr = wmap ? [...wmap.values()]
-      .sort((a, b) => (b.totalInput + b.totalOutput) - (a.totalInput + a.totalOutput))
+      .sort((a, b) => modelTokenTotal(b) - modelTokenTotal(a))
       .slice(0, MAX_MODELS) : []
 
     return {
@@ -204,7 +364,11 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
       endMs: wk + 7 * MS_PER_DAY,
       inputTokens,
       outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      reasoningTokens,
       totalCost,
+      accountingVersion: ACCOUNTING_VERSION,
       messageCount,
       sessionCount,
       change,
@@ -217,6 +381,9 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
 
   const totalInput = weeks.reduce((s, w) => s + w.inputTokens, 0)
   const totalOutput = weeks.reduce((s, w) => s + w.outputTokens, 0)
+  const totalCacheRead = weeks.reduce((s, w) => s + (w.cacheReadTokens ?? 0), 0)
+  const totalCacheWrite = weeks.reduce((s, w) => s + (w.cacheWriteTokens ?? 0), 0)
+  const totalReasoning = weeks.reduce((s, w) => s + (w.reasoningTokens ?? 0), 0)
   const totalCostW = weeks.reduce((s, w) => s + w.totalCost, 0)
   const totalMessageCount = weeks.reduce((s, w) => s + (w.messageCount ?? 0), 0)
   const totalSessionCount = weeks.reduce((s, w) => s + (w.sessionCount ?? 0), 0)
@@ -231,11 +398,14 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
         existing.totalCost += model.totalCost
         existing.totalInput += model.totalInput
         existing.totalOutput += model.totalOutput
+        existing.totalCacheRead += model.totalCacheRead
+        existing.totalCacheWrite += model.totalCacheWrite
+        existing.totalReasoning += model.totalReasoning
       }
     }
   }
   const monthModels = [...monthModelMap.values()]
-    .sort((a, b) => (b.totalInput + b.totalOutput) - (a.totalInput + a.totalOutput))
+    .sort((a, b) => modelTokenTotal(b) - modelTokenTotal(a))
     .slice(0, MAX_MODELS)
 
   return {
@@ -243,7 +413,11 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
     endMs: monthEndMs,
     inputTokens: totalInput,
     outputTokens: totalOutput,
+    cacheReadTokens: totalCacheRead,
+    cacheWriteTokens: totalCacheWrite,
+    reasoningTokens: totalReasoning,
     totalCost: totalCostW,
+    accountingVersion: ACCOUNTING_VERSION,
     messageCount: totalMessageCount,
     sessionCount: totalSessionCount,
     change: null,
@@ -256,6 +430,12 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
 
 // ─── Previous-period lookup ─────────────────────────────────────────────────
 
+/**
+ * Billed token total for the period immediately before `startMs`, or `null`
+ * when that period is not cached. Uses the same billed metric the dialog shows
+ * as "Total" (input + output) so the period-over-period diff is computed on a
+ * like-for-like basis instead of comparing billed against cache-inflated totals.
+ */
 export function findPreviousPeriodTotal(
   startMs: number,
   gran: Granularity,
@@ -267,7 +447,7 @@ export function findPreviousPeriodTotal(
     const prevStartMs = getPrevMonthStartMs(startMs)
     const prevCached = getCachedMonth(prevStartMs)
     if (prevCached) {
-      previousTotal = prevCached.inputTokens + prevCached.outputTokens
+      previousTotal = periodBilledTokens(prevCached)
     }
   } else {
     const periodMs = gran === "week" ? 7 * MS_PER_DAY : MS_PER_DAY
@@ -279,7 +459,7 @@ export function findPreviousPeriodTotal(
     const currList = currCached?.[periodField]
     const prevPeriod = currList?.find((p: CachePeriod) => p.startMs === prevStartMs)
     if (prevPeriod) {
-      previousTotal = prevPeriod.inputTokens + prevPeriod.outputTokens
+      previousTotal = periodBilledTokens(prevPeriod)
     }
 
     if (previousTotal === null) {
@@ -288,7 +468,7 @@ export function findPreviousPeriodTotal(
       const prevList = prevCached?.[periodField]
       const prevP = prevList?.find((p: CachePeriod) => p.startMs === prevStartMs)
       if (prevP) {
-        previousTotal = prevP.inputTokens + prevP.outputTokens
+        previousTotal = periodBilledTokens(prevP)
       }
     }
   }
@@ -318,6 +498,62 @@ export interface TrendSeries {
 }
 
 /**
+ * How the trend window's right edge is chosen.
+ *
+ * - `"follow"`: the window keeps sliding with the live clock (window ends at
+ *   the current instant). This is the historical/default behavior.
+ * - `"lock"`: the window is pinned to the period currently selected in the
+ *   dialog, so navigating to an older month/week/day rewinds the whole series
+ *   instead of showing the same trailing window every time.
+ */
+export type TrendsMode = "follow" | "lock"
+
+export const DEFAULT_TRENDS_MODE: TrendsMode = "follow"
+
+/**
+ * Parses the `OPENCODE_MODEL_USAGE_TRENDS_MODE` environment value.
+ * Anything that is not `"lock"` (case-insensitive) resolves to the safe default
+ * `"follow"`, preserving the pre-existing behavior.
+ */
+export function resolveTrendsMode(raw?: string | null): TrendsMode {
+  return raw?.trim().toLowerCase() === "lock" ? "lock" : DEFAULT_TRENDS_MODE
+}
+
+/**
+ * Reference instant (ms epoch) used as the right edge of the trend window.
+ *
+ * - `"follow"` returns `now` unchanged (trailing window ending at the clock).
+ * - `"lock"` returns the last instant of the selected period, clamped to `now`
+ *   so the CURRENT period still behaves like `"follow"` instead of anchoring
+ *   in the future.
+ *
+ * `periodStartMs` is optional and only used as a lower clamp.
+ */
+export function resolveTrendAnchor(
+  mode: TrendsMode,
+  now: number,
+  periodEndMs: number,
+  periodStartMs: number = Number.NEGATIVE_INFINITY,
+): number {
+  if (mode === "follow") return now
+  // endMs is exclusive, so the last representable instant is endMs - 1.
+  const pinned = Math.min(periodEndMs - 1, now)
+  return Math.max(pinned, periodStartMs)
+}
+
+/**
+ * Optional follow/lock configuration for {@link computeTrendSeries}.
+ * When `periodEndMs` is omitted the series always ends at `now`.
+ */
+export interface TrendSeriesOptions {
+  mode?: TrendsMode
+  /** Exclusive end of the selected period (used as the lock anchor). */
+  periodEndMs?: number
+  /** Inclusive start of the selected period (lower clamp for the anchor). */
+  periodStartMs?: number
+}
+
+/**
  * Computes a token-usage trend series over a granularity-defined trailing
  * window, preferring cached per-day data over on-demand DB fetches.
  *
@@ -328,10 +564,10 @@ export interface TrendSeries {
  *
  * For each calendar month overlapping the window, this function PREFERS the
  * cache: if `getCachedMonth(monthStartMs)` returns a period with a non-null
- * `days` array, those per-day totals (`inputTokens + outputTokens`) are used.
- * Only for months the cache does not cover does it fall back to
- * `fetchDaily(monthStartMs, monthEndMs)`, mapping each `DailyTotal`'s
- * `day_start` → `input_tokens + output_tokens`. A per-day series over the whole
+ * `days` array, those per-day raw totals (input + output + cache read/write)
+ * are used. Only for months the cache does not cover does it fall back to
+ * `fetchDaily(monthStartMs, monthEndMs)`, mapping each `DailyTotal`'s raw
+ * token counters. A per-day series over the whole
  * window is then aggregated into the target buckets (zero-filled, NEWEST →
  * oldest) and the peak weekday is derived from the per-day totals.
  *
@@ -339,9 +575,15 @@ export interface TrendSeries {
  * it performs no direct DB/cache access itself.
  *
  * @param gran - the bucketing granularity (`"month"` | `"week"` | `"day"`).
- * @param now - the reference ms-epoch (the window ends at `now`).
+ * @param now - the reference ms-epoch (the window ends at `now`). Use
+ *   `resolveTrendAnchor` to derive this from the follow/lock trends mode.
  * @param getCachedMonth - resolves a cached `CachePeriod` for a month start.
  * @param fetchDaily - fetches per-day DB totals for `[startMs, endMs)`.
+ * @param modeOrOptions - `"follow"` (default) or `"lock"`, or an options object
+ *   carrying the mode plus the selected period bounds. In `"lock"` mode the
+ *   window is anchored to `periodEndMs` instead of `now`.
+ * @param periodEndMs - optional exclusive end of the selected period when the
+ *   fifth argument is a bare mode string.
  * @returns a `TrendSeries` with zero-filled bucketed values (NEWEST first),
  *   parallel labels, and peak weekday.
  */
@@ -350,7 +592,18 @@ export function computeTrendSeries(
   now: number,
   getCachedMonth: (ms: number) => CachePeriod | undefined,
   fetchDaily: (startMs: number, endMs: number) => DailyTotal[],
+  modeOrOptions: TrendsMode | TrendSeriesOptions = DEFAULT_TRENDS_MODE,
+  periodEndMs?: number,
 ): TrendSeries {
+  const opts: TrendSeriesOptions =
+    typeof modeOrOptions === "string"
+      ? { mode: modeOrOptions, periodEndMs }
+      : modeOrOptions
+  const mode = opts.mode ?? DEFAULT_TRENDS_MODE
+  if (opts.periodEndMs !== undefined) {
+    now = resolveTrendAnchor(mode, now, opts.periodEndMs, opts.periodStartMs)
+  }
+
   const nowDate = new Date(now)
   const currentYear = nowDate.getUTCFullYear()
   const currentMonth = nowDate.getUTCMonth()
@@ -382,13 +635,20 @@ export function computeTrendSeries(
     if (cached && cached.days) {
       for (const d of cached.days) {
         if (d.startMs >= startMs && d.startMs < endMs) {
-          dayMap.set(d.startMs, (dayMap.get(d.startMs) ?? 0) + d.inputTokens + d.outputTokens)
+          dayMap.set(d.startMs, (dayMap.get(d.startMs) ?? 0) + periodTotalTokens(d))
         }
       }
     } else {
       for (const r of fetchDaily(monthStartMs, monthEndMs)) {
         if (r.day_start >= startMs && r.day_start < endMs) {
-          dayMap.set(r.day_start, (dayMap.get(r.day_start) ?? 0) + r.input_tokens + r.output_tokens)
+          dayMap.set(
+            r.day_start,
+            (dayMap.get(r.day_start) ?? 0) +
+              (r.input_tokens ?? 0) +
+              (r.output_tokens ?? 0) +
+              (r.cache_read_tokens ?? 0) +
+              (r.cache_write_tokens ?? 0),
+          )
         }
       }
     }

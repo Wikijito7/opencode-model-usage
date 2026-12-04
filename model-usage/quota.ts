@@ -36,6 +36,13 @@ export function withGuard<T>(fn: () => Promise<T>): () => Promise<T | undefined>
 
 export type GoAuth = { type: "bearer" | "cookie"; value: string }
 
+/** How long a resolved Go credential is reused by `getGoAuthCached`. */
+const GO_AUTH_CACHE_MS = 60_000
+
+type GoAuthCache = { readonly value: GoAuth | null; readonly at: number }
+
+let goAuthCache: GoAuthCache | null = null
+
 /**
  * Resolve Go credentials, in priority order:
  *  1. `OPENCODE_GO_API_KEY` (Console API key)
@@ -75,6 +82,34 @@ export function getGoAuth(): GoAuth | null {
   if (cookie) return { type: "cookie", value: cookie }
 
   return null
+}
+
+/**
+ * Memoized Go credential lookup for the reactive sidebar.
+ *
+ * `getGoAuth` is deliberately cheap to call but still stats/reads `auth.json`
+ * on every invocation, so the sidebar's render path must not call it directly.
+ * This wrapper caches both hits and misses for a short TTL so a hot render /
+ * quota-recompute loop cannot repeatedly touch disk, while credential rotation
+ * (env changes, `opencode auth`, or a re-login) is still picked up within a
+ * minute. Pass `force` after a user-visible auth change.
+ *
+ * The uncached `getGoAuth` stays exported because live credential state is
+ * observable (tests and CLI callers rely on it); this is an opt-in cache.
+ */
+export function getGoAuthCached(force = false): GoAuth | null {
+  const now = Date.now()
+  if (!force && goAuthCache && now - goAuthCache.at < GO_AUTH_CACHE_MS) {
+    return goAuthCache.value
+  }
+  const value = getGoAuth()
+  goAuthCache = { value, at: now }
+  return value
+}
+
+/** Drop the memoized credential so the next `getGoAuthCached` re-reads disk. */
+export function clearGoAuthCache(): void {
+  goAuthCache = null
 }
 
 /** Coerce a usage percent; returns null for missing/non-finite/out-of-range values. */

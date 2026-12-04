@@ -25,6 +25,9 @@ function makeData(): ExportData {
         provider: "Anthropic",
         model: "claude-3-5-sonnet",
         input: 1234,
+        cacheRead: 0,
+        cacheWrite: 0,
+        reasoning: 0,
         output: 5678,
         totalTokens: 6912,
         sharePct: 62.5,
@@ -35,6 +38,9 @@ function makeData(): ExportData {
         provider: "OpenAI",
         model: "gpt-4o",
         input: 200,
+        cacheRead: 0,
+        cacheWrite: 0,
+        reasoning: 0,
         output: 300,
         totalTokens: 500,
         sharePct: 37.5,
@@ -45,6 +51,9 @@ function makeData(): ExportData {
         provider: "OpenAI",
         model: "gpt-4o-mini",
         input: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        reasoning: 0,
         output: 0,
         totalTokens: 0,
         sharePct: 0,
@@ -53,6 +62,9 @@ function makeData(): ExportData {
       },
     ],
     totalInput: 1434,
+    totalCacheRead: 0,
+    totalCacheWrite: 0,
+    totalReasoning: 0,
     totalOutput: 5978,
     totalTokens: 7412,
     totalCost: 0.75,
@@ -68,6 +80,9 @@ function makeEmptyData(): ExportData {
     sortMode: "tokens",
     rows: [],
     totalInput: 0,
+    totalCacheRead: 0,
+    totalCacheWrite: 0,
+    totalReasoning: 0,
     totalOutput: 0,
     totalTokens: 0,
     totalCost: 0,
@@ -118,12 +133,12 @@ describe("buildMarkdown", () => {
     const expected = [
       "## Usage · 2026-01-01 → 2026-01-31 (month) · sorted by tokens",
       "",
-      "| Provider | Model | Input | Output | Total tokens | Share % | Cost | Cost/1M |",
-      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-      "| Anthropic | claude-3-5-sonnet | 1,234 | 5,678 | 6,912 | 62.5% | $0.50 | $2.50/1M |",
-      "| OpenAI | gpt-4o | 200 | 300 | 500 | 37.5% | $0.25 | free |",
-      "| OpenAI | gpt-4o-mini | 0 | 0 | 0 | 0% | $0.00 |  |",
-      "|  | **Total** | 1,434 | 5,978 | 7,412 | 100% | $0.75 |  |",
+      "| Provider | Model | Billed input | Cached read | Cache write | Reasoning | Output | Total tokens | Share % | Cost | Cost/1M |",
+      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+      "| Anthropic | claude-3-5-sonnet | 1,234 | 0 | 0 | 0 | 5,678 | 6,912 | 62.5% | $0.50 | $2.50/1M |",
+      "| OpenAI | gpt-4o | 200 | 0 | 0 | 0 | 300 | 500 | 37.5% | $0.25 | free |",
+      "| OpenAI | gpt-4o-mini | 0 | 0 | 0 | 0 | 0 | 0 | 0% | $0.00 |  |",
+      "|  | **Total** | 1,434 | 0 | 0 | 0 | 5,978 | 7,412 | 100% | $0.75 |  |",
     ].join("\n")
     expect(out).toBe(expected)
   })
@@ -134,7 +149,7 @@ describe("buildMarkdown", () => {
 
     // Header and separator include the Cost/1M column.
     expect(lines[2]).toBe(
-      "| Provider | Model | Input | Output | Total tokens | Share % | Cost | Cost/1M |"
+      "| Provider | Model | Billed input | Cached read | Cache write | Reasoning | Output | Total tokens | Share % | Cost | Cost/1M |"
     )
     // Paid model → $X.XX/1M.
     expect(lines[4]).toContain("| $2.50/1M |")
@@ -153,6 +168,9 @@ describe("buildMarkdown", () => {
         provider: "Pipe|Co",
         model: "back\\slash\nmodel",
         input: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        reasoning: 0,
         output: 2,
         totalTokens: 3,
         sharePct: 100,
@@ -169,10 +187,10 @@ describe("buildMarkdown", () => {
     const expected = [
       "## Usage · 2026-01-01 → 2026-01-31 (month) · sorted by tokens",
       "",
-      "| Provider | Model | Input | Output | Total tokens | Share % | Cost | Cost/1M |",
-      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-      "| Pipe\\|Co | back\\\\slash\\nmodel | 1 | 2 | 3 | 100% | $1.00 | $3.00/1M |",
-      "|  | **Total** | 1 | 2 | 3 | 100% | $1.00 |  |",
+      "| Provider | Model | Billed input | Cached read | Cache write | Reasoning | Output | Total tokens | Share % | Cost | Cost/1M |",
+      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+      "| Pipe\\|Co | back\\\\slash\\nmodel | 1 | 0 | 0 | 0 | 2 | 3 | 100% | $1.00 | $3.00/1M |",
+      "|  | **Total** | 1 | 0 | 0 | 0 | 2 | 3 | 100% | $1.00 |  |",
     ].join("\n")
     expect(out).toBe(expected)
 
@@ -186,9 +204,9 @@ describe("buildMarkdown", () => {
     const expected = [
       "## Usage · 2026-02-01 → 2026-02-28 (month) · sorted by tokens",
       "",
-      "| Provider | Model | Input | Output | Total tokens | Share % | Cost | Cost/1M |",
-      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-      "|  | **Total** | 0 | 0 | 0 | 100% | $0.00 |  |",
+      "| Provider | Model | Billed input | Cached read | Cache write | Reasoning | Output | Total tokens | Share % | Cost | Cost/1M |",
+      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+      "|  | **Total** | 0 | 0 | 0 | 0 | 0 | 0 | 100% | $0.00 |  |",
     ].join("\n")
     expect(out).toBe(expected)
   })
@@ -230,12 +248,12 @@ describe("buildMarkdown", () => {
     const expected = [
       "## Usage · 2026-01-01 → 2026-01-31 (month) · sorted by tokens",
       "",
-      "| Provider | Model | Input | Output | Total tokens | Share % | Cost | Cost/1M |",
-      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-      "| Anthropic | claude-3-5-sonnet | 1,234 | 5,678 | 6,912 | 62.5% | $0.50 | $2.50/1M |",
-      "| OpenAI | gpt-4o | 200 | 300 | 500 | 37.5% | $0.25 | free |",
-      "| OpenAI | gpt-4o-mini | 0 | 0 | 0 | 0% | $0.00 |  |",
-      "|  | **Total** | 1,434 | 5,978 | 7,412 | 100% | $0.75 |  |",
+      "| Provider | Model | Billed input | Cached read | Cache write | Reasoning | Output | Total tokens | Share % | Cost | Cost/1M |",
+      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+      "| Anthropic | claude-3-5-sonnet | 1,234 | 0 | 0 | 0 | 5,678 | 6,912 | 62.5% | $0.50 | $2.50/1M |",
+      "| OpenAI | gpt-4o | 200 | 0 | 0 | 0 | 300 | 500 | 37.5% | $0.25 | free |",
+      "| OpenAI | gpt-4o-mini | 0 | 0 | 0 | 0 | 0 | 0 | 0% | $0.00 |  |",
+      "|  | **Total** | 1,434 | 0 | 0 | 0 | 5,978 | 7,412 | 100% | $0.75 |  |",
       "",
       "## Trends · last 2 months",
       "",
@@ -256,6 +274,36 @@ describe("buildMarkdown", () => {
     expect(out).toContain("| Jan 30 | 500 |")
     expect(out).not.toContain("Most used on:")
   })
+
+  it("renders cache read/write and reasoning as separate columns", () => {
+    const data = makeData()
+    data.rows = [
+      {
+        provider: "P",
+        model: "M",
+        input: 100,
+        cacheRead: 30,
+        cacheWrite: 20,
+        reasoning: 10,
+        output: 50,
+        totalTokens: 200,
+        sharePct: 100,
+        cost: 1,
+        costPerMillion: 5000,
+      },
+    ]
+    data.totalInput = 100
+    data.totalCacheRead = 30
+    data.totalCacheWrite = 20
+    data.totalReasoning = 10
+    data.totalOutput = 50
+    data.totalTokens = 200
+    data.totalCost = 1
+
+    const out = buildMarkdown(data)
+    expect(out).toContain("| P | M | 100 | 30 | 20 | 10 | 50 | 200 | 100% | $1.00 | $5000.00/1M |")
+    expect(out).toContain("|  | **Total** | 100 | 30 | 20 | 10 | 50 | 200 | 100% | $1.00 |  |")
+  })
 })
 
 // ─── buildCsv ────────────────────────────────────────────────────────────────
@@ -264,11 +312,11 @@ describe("buildCsv", () => {
   it("emits header, raw-number data rows, and TOTAL row", () => {
     const out = buildCsv(makeData())
     const expected = [
-      "period_start,period_end,provider,model,input,output,total_tokens,share_pct,sort_mode,cost,cost_per_1m,projected_cost,sessions,messages,peak_weekday",
-      "2026-01-01,2026-01-31,Anthropic,claude-3-5-sonnet,1234,5678,6912,62.5,tokens,0.50,2.50,,,,",
-      "2026-01-01,2026-01-31,OpenAI,gpt-4o,200,300,500,37.5,tokens,0.25,0,,,,",
-      "2026-01-01,2026-01-31,OpenAI,gpt-4o-mini,0,0,0,0,tokens,0.00,,,,,",
-      "2026-01-01,2026-01-31,,TOTAL,1434,5978,7412,100,tokens,0.75,,,,,",
+      "period_start,period_end,provider,model,billed_input,cached_read,cache_write,reasoning,output,total_tokens,share_pct,sort_mode,cost,cost_per_1m,projected_cost,sessions,messages,peak_weekday",
+      "2026-01-01,2026-01-31,Anthropic,claude-3-5-sonnet,1234,0,0,0,5678,6912,62.5,tokens,0.50,2.50,,,,",
+      "2026-01-01,2026-01-31,OpenAI,gpt-4o,200,0,0,0,300,500,37.5,tokens,0.25,0,,,,",
+      "2026-01-01,2026-01-31,OpenAI,gpt-4o-mini,0,0,0,0,0,0,0,tokens,0.00,,,,,",
+      "2026-01-01,2026-01-31,,TOTAL,1434,0,0,0,5978,7412,100,tokens,0.75,,,,,",
     ].join("\n")
     expect(out).toBe(expected)
   })
@@ -305,6 +353,9 @@ describe("buildCsv", () => {
         provider: "Co, Inc.",
         model: 'he said "hi"\nbye',
         input: 10,
+        cacheRead: 0,
+        cacheWrite: 0,
+        reasoning: 0,
         output: 20,
         totalTokens: 30,
         sharePct: 50,
@@ -319,10 +370,10 @@ describe("buildCsv", () => {
 
     const out = buildCsv(data)
     const expected = [
-      "period_start,period_end,provider,model,input,output,total_tokens,share_pct,sort_mode,cost,cost_per_1m,projected_cost,sessions,messages,peak_weekday",
+      "period_start,period_end,provider,model,billed_input,cached_read,cache_write,reasoning,output,total_tokens,share_pct,sort_mode,cost,cost_per_1m,projected_cost,sessions,messages,peak_weekday",
       // The model field contains an actual newline inside the quoted field (valid RFC 4180).
-      '2026-01-01,2026-01-31,"Co, Inc.","he said ""hi""\nbye",10,20,30,50,tokens,0.10,1.50,,,,',
-      "2026-01-01,2026-01-31,,TOTAL,10,20,30,100,tokens,0.10,,,,,",
+      '2026-01-01,2026-01-31,"Co, Inc.","he said ""hi""\nbye",10,0,0,0,20,30,50,tokens,0.10,1.50,,,,',
+      "2026-01-01,2026-01-31,,TOTAL,10,0,0,0,20,30,100,tokens,0.10,,,,,",
     ].join("\n")
     expect(out).toBe(expected)
     // Quoted fields must start and end with a double quote and have doubled inner quotes.
@@ -339,11 +390,45 @@ describe("buildCsv", () => {
     expect(dataLine).not.toContain('"62.5"')
   })
 
+  it("emits cache/reasoning columns for data and totals rows", () => {
+    const data = makeData()
+    data.rows = [
+      {
+        provider: "P",
+        model: "M",
+        input: 100,
+        cacheRead: 30,
+        cacheWrite: 20,
+        reasoning: 10,
+        output: 50,
+        totalTokens: 200,
+        sharePct: 100,
+        cost: 1,
+        costPerMillion: 5000,
+      },
+    ]
+    data.totalInput = 100
+    data.totalCacheRead = 30
+    data.totalCacheWrite = 20
+    data.totalReasoning = 10
+    data.totalOutput = 50
+    data.totalTokens = 200
+    data.totalCost = 1
+
+    const lines = buildCsv(data).split("\n")
+    expect(lines[1]).toBe(
+      "2026-01-01,2026-01-31,P,M,100,30,20,10,50,200,100,tokens,1.00,5000.00,,,,"
+    )
+    expect(lines[2]).toBe(
+      "2026-01-01,2026-01-31,,TOTAL,100,30,20,10,50,200,100,tokens,1.00,,,,,"
+    )
+  })
+
   it("emits header and TOTAL row when there are no rows", () => {
     const out = buildCsv(makeEmptyData())
     const expected = [
-      "period_start,period_end,provider,model,input,output,total_tokens,share_pct,sort_mode,cost,cost_per_1m,projected_cost,sessions,messages,peak_weekday",
-      "2026-02-01,2026-02-28,,TOTAL,0,0,0,100,tokens,0.00,,,,,",
+      "period_start,period_end,provider,model,billed_input,cached_read,cache_write,reasoning,output,total_tokens,share_pct,sort_mode,cost,cost_per_1m,projected_cost,sessions,messages,peak_weekday",
+      "2026-02-01,2026-02-28,,TOTAL,0,0,0,0,0,0,100,tokens,0.00,,,,,",
     ].join("\n")
     expect(out).toBe(expected)
   })
@@ -351,7 +436,7 @@ describe("buildCsv", () => {
   it("header ends with sessions,messages,peak_weekday; model rows leave them empty", () => {
     const lines = buildCsv(makeStatsData()).split("\n")
     expect(lines[0]).toBe(
-      "period_start,period_end,provider,model,input,output,total_tokens,share_pct,sort_mode,cost,cost_per_1m,projected_cost,sessions,messages,peak_weekday"
+      "period_start,period_end,provider,model,billed_input,cached_read,cache_write,reasoning,output,total_tokens,share_pct,sort_mode,cost,cost_per_1m,projected_cost,sessions,messages,peak_weekday"
     )
     expect(lines[0]).toMatch(/peak_weekday$/)
     // Model rows keep sessions, messages, and peak_weekday empty.
@@ -363,12 +448,12 @@ describe("buildCsv", () => {
     const out = buildCsv(makeStatsData())
     const totalLine = out.split("\n")[4]
     expect(totalLine).toBe(
-      "2026-01-01,2026-01-31,,TOTAL,1434,5978,7412,100,tokens,0.75,,,42,1337,"
+      "2026-01-01,2026-01-31,,TOTAL,1434,0,0,0,5978,7412,100,tokens,0.75,,,42,1337,"
     )
     // When null, the totals row keeps sessions/messages/peak_weekday empty.
     const nullTotal = buildCsv(makeData()).split("\n")[4]
     expect(nullTotal).toBe(
-      "2026-01-01,2026-01-31,,TOTAL,1434,5978,7412,100,tokens,0.75,,,,,"
+      "2026-01-01,2026-01-31,,TOTAL,1434,0,0,0,5978,7412,100,tokens,0.75,,,,,"
     )
   })
 
@@ -381,7 +466,7 @@ describe("buildCsv", () => {
     expect(lines[2]).toMatch(/0,,,,$/)
     // Totals row fills peak_weekday from trends.peakWeekday.
     expect(lines[4]).toBe(
-      "2026-01-01,2026-01-31,,TOTAL,1434,5978,7412,100,tokens,0.75,,,,,Wednesday"
+      "2026-01-01,2026-01-31,,TOTAL,1434,0,0,0,5978,7412,100,tokens,0.75,,,,,Wednesday"
     )
     // When trends is null, the totals row leaves peak_weekday empty.
     expect(buildCsv(makeData()).split("\n")[4]).toMatch(/0\.75,,,,,$/)
@@ -395,7 +480,7 @@ describe("buildJson", () => {
     const parsed = JSON.parse(buildJson(makeData())) as {
       period: { start: string; end: string; granularity: string }
       sortMode: string
-      totals: { input: number; output: number; tokens: number; cost: number }
+      totals: { billedInput: number; cachedRead: number; cacheWrite: number; reasoning: number; output: number; tokens: number; cost: number }
       projection: unknown
       periodStats: unknown
       trends: unknown
@@ -408,7 +493,10 @@ describe("buildJson", () => {
       granularity: "month",
     })
     expect(parsed.totals).toEqual({
-      input: 1434,
+      billedInput: 1434,
+      cachedRead: 0,
+      cacheWrite: 0,
+      reasoning: 0,
       output: 5978,
       tokens: 7412,
       cost: 0.75,
@@ -420,7 +508,10 @@ describe("buildJson", () => {
     expect(parsed.models[0]).toEqual({
       provider: "Anthropic",
       model: "claude-3-5-sonnet",
-      input: 1234,
+      billedInput: 1234,
+      cachedRead: 0,
+      cacheWrite: 0,
+      reasoning: 0,
       output: 5678,
       totalTokens: 6912,
       sharePct: 62.5,
@@ -429,6 +520,54 @@ describe("buildJson", () => {
     })
     expect(parsed.models[1]).toMatchObject({ costPerMillion: 0 })
     expect(parsed.models[2]).toMatchObject({ costPerMillion: null })
+  })
+
+  it("emits cache/reasoning per model and in totals", () => {
+    const data = makeData()
+    data.rows = [
+      {
+        provider: "P",
+        model: "M",
+        input: 100,
+        cacheRead: 30,
+        cacheWrite: 20,
+        reasoning: 10,
+        output: 50,
+        totalTokens: 200,
+        sharePct: 100,
+        cost: 1,
+        costPerMillion: 5000,
+      },
+    ]
+    data.totalInput = 100
+    data.totalCacheRead = 30
+    data.totalCacheWrite = 20
+    data.totalReasoning = 10
+    data.totalOutput = 50
+    data.totalTokens = 200
+    data.totalCost = 1
+
+    const parsed = JSON.parse(buildJson(data)) as {
+      totals: Record<string, number>
+      models: Array<Record<string, number>>
+    }
+    expect(parsed.totals).toEqual({
+      billedInput: 100,
+      cachedRead: 30,
+      cacheWrite: 20,
+      reasoning: 10,
+      output: 50,
+      tokens: 200,
+      cost: 1,
+    })
+    expect(parsed.models[0]).toMatchObject({
+      billedInput: 100,
+      cachedRead: 30,
+      cacheWrite: 20,
+      reasoning: 10,
+      output: 50,
+      totalTokens: 200,
+    })
   })
 
   it("emits costPerMillion as number/0/null and projection as object/null", () => {
@@ -475,14 +614,14 @@ describe("buildJson", () => {
       projection: unknown
       periodStats: unknown
       trends: unknown
-      totals: { input: number; output: number; tokens: number; cost: number }
+      totals: { billedInput: number; cachedRead: number; cacheWrite: number; reasoning: number; output: number; tokens: number; cost: number }
     }
     expect(parsed.sortMode).toBe("tokens")
     expect(parsed.models).toEqual([])
     expect(parsed.projection).toBeNull()
     expect(parsed.periodStats).toBeNull()
     expect(parsed.trends).toBeNull()
-    expect(parsed.totals).toEqual({ input: 0, output: 0, tokens: 0, cost: 0 })
+    expect(parsed.totals).toEqual({ billedInput: 0, cachedRead: 0, cacheWrite: 0, reasoning: 0, output: 0, tokens: 0, cost: 0 })
   })
 
   it("emits periodStats as null when absent and object when present", () => {
@@ -530,8 +669,11 @@ describe("buildText", () => {
     const expected = [
       "Usage · 2026-01-01 → 2026-01-31 (month) · sorted by tokens",
       "Total: 7,412 tokens · $0.75",
-      "↑ Input  1,434",
-      "↓ Output 5,978",
+      "↑ Billed input 1,434",
+      "◎ Cached read  0",
+      "✎ Cache write  0",
+      "✦ Reasoning    0",
+      "↓ Output       5,978",
       "Anthropic/claude-3-5-sonnet — 6,912 tokens · 62.5% · $0.50 · $2.50/1M",
       "OpenAI/gpt-4o — 500 tokens · 37.5% · $0.25 · free",
       "OpenAI/gpt-4o-mini — 0 tokens · 0% · $0.00",
@@ -544,10 +686,28 @@ describe("buildText", () => {
     const expected = [
       "Usage · 2026-02-01 → 2026-02-28 (month) · sorted by tokens",
       "Total: 0 tokens · $0.00",
-      "↑ Input  0",
-      "↓ Output 0",
+      "↑ Billed input 0",
+      "◎ Cached read  0",
+      "✎ Cache write  0",
+      "✦ Reasoning    0",
+      "↓ Output       0",
     ].join("\n")
     expect(out).toBe(expected)
+  })
+
+  it("renders cache/reasoning totals as separate lines", () => {
+    const data = makeData()
+    data.totalCacheRead = 30
+    data.totalCacheWrite = 20
+    data.totalReasoning = 10
+    data.totalTokens = 7412
+
+    const out = buildText(data)
+    expect(out).toContain("↑ Billed input 1,434")
+    expect(out).toContain("◎ Cached read  30")
+    expect(out).toContain("✎ Cache write  20")
+    expect(out).toContain("✦ Reasoning    10")
+    expect(out).toContain("↓ Output       5,978")
   })
 
   it("appends an On pace line only when a projection is present", () => {
@@ -583,8 +743,11 @@ describe("buildText", () => {
     const expected = [
       "Usage · 2026-01-01 → 2026-01-31 (month) · sorted by tokens",
       "Total: 7,412 tokens · $0.75",
-      "↑ Input  1,434",
-      "↓ Output 5,978",
+      "↑ Billed input 1,434",
+      "◎ Cached read  0",
+      "✎ Cache write  0",
+      "✦ Reasoning    0",
+      "↓ Output       5,978",
       "Anthropic/claude-3-5-sonnet — 6,912 tokens · 62.5% · $0.50 · $2.50/1M",
       "OpenAI/gpt-4o — 500 tokens · 37.5% · $0.25 · free",
       "OpenAI/gpt-4o-mini — 0 tokens · 0% · $0.00",
@@ -620,10 +783,10 @@ describe("sortMode reflection", () => {
     for (const mode of ["tokens", "cost", "price"] as const) {
       const lines = buildCsv(makeSortedData(mode)).split("\n")
       expect(lines).toContain(
-        `2026-01-01,2026-01-31,Anthropic,claude-3-5-sonnet,1234,5678,6912,62.5,${mode},0.50,2.50,,,,`
+        `2026-01-01,2026-01-31,Anthropic,claude-3-5-sonnet,1234,0,0,0,5678,6912,62.5,${mode},0.50,2.50,,,,`
       )
       expect(lines).toContain(
-        `2026-01-01,2026-01-31,,TOTAL,1434,5978,7412,100,${mode},0.75,,,,,`
+        `2026-01-01,2026-01-31,,TOTAL,1434,0,0,0,5978,7412,100,${mode},0.75,,,,,`
       )
     }
   })
@@ -656,6 +819,9 @@ describe("rounding to two decimals", () => {
         provider: "Anthropic",
         model: "claude-round",
         input: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        reasoning: 0,
         output: 1,
         totalTokens: 100,
         sharePct: 62.525,
@@ -772,6 +938,9 @@ function makeModel(partial: Partial<ModelUsage>): ModelUsage {
     totalCost: 0,
     totalInput: 0,
     totalOutput: 0,
+    totalCacheRead: 0,
+    totalCacheWrite: 0,
+    totalReasoning: 0,
     ...partial,
   }
 }
@@ -781,8 +950,11 @@ function makeUsage(
   totalInput: number,
   totalOutput: number,
   totalCost: number,
+  totalCacheRead = 0,
+  totalCacheWrite = 0,
+  totalReasoning = 0,
 ): UsageData {
-  return { models, totalInput, totalOutput, totalCost }
+  return { models, totalInput, totalOutput, totalCacheRead, totalCacheWrite, totalReasoning, totalCost }
 }
 
 describe("buildExportData", () => {
@@ -813,6 +985,9 @@ describe("buildExportData", () => {
       provider: "anthropic",
       model: "claude-3-5-sonnet",
       input: 1200,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reasoning: 0,
       output: 300,
       totalTokens: 1500,
       sharePct: expect.any(Number),
@@ -823,12 +998,57 @@ describe("buildExportData", () => {
       provider: "openai",
       model: "gpt-4o",
       input: 500,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reasoning: 0,
       output: 100,
       totalTokens: 600,
       sharePct: expect.any(Number),
       cost: 0.4,
       costPerMillion: expect.any(Number),
     })
+  })
+
+  it("maps cache/reasoning and includes cache in totalTokens and the grand total", () => {
+    const models: ModelUsage[] = [
+      makeModel({
+        providerID: "anthropic",
+        modelID: "claude",
+        totalInput: 100,
+        totalOutput: 50,
+        totalCacheRead: 30,
+        totalCacheWrite: 20,
+        totalReasoning: 10,
+        totalCost: 1,
+      }),
+    ]
+    const usage = makeUsage(models, 100, 50, 1, 30, 20, 10)
+
+    const result = buildExportData({
+      usage,
+      sortedModels: models,
+      period: PERIOD,
+      sortKey: TOKENS,
+      projection: null,
+      periodStats: null,
+      trends: null,
+    })
+
+    expect(result.rows[0]).toMatchObject({
+      input: 100,
+      cacheRead: 30,
+      cacheWrite: 20,
+      reasoning: 10,
+      output: 50,
+      totalTokens: 200,
+      sharePct: 100,
+    })
+    expect(result.totalCacheRead).toBe(30)
+    expect(result.totalCacheWrite).toBe(20)
+    expect(result.totalReasoning).toBe(10)
+    expect(result.totalTokens).toBe(200)
+    // costPerMillion uses the cache-inclusive raw total: 1 / 200 * 1e6.
+    expect(result.rows[0].costPerMillion).toBe(5000)
   })
 
   it("computes sharePct as the model's token share of the grand total (tokens sort)", () => {

@@ -77,6 +77,7 @@ function makeAnalysis(): AnalysisData {
         outputTokens: 500,
         cacheRead: 0,
         cacheWrite: 0,
+        reasoningTokens: 0,
         cost: 0,
         peakInputTokens: 1000,
       }),
@@ -146,6 +147,7 @@ function makeData(): AnalyzeExportData {
         outputTokens: 3000,
         cacheRead: 1000,
         cacheWrite: 500,
+        reasoningTokens: 0,
         cost: 1.25,
         peakInputTokens: 7000,
       },
@@ -157,6 +159,7 @@ function makeData(): AnalyzeExportData {
         outputTokens: 500,
         cacheRead: 0,
         cacheWrite: 0,
+        reasoningTokens: 0,
         cost: 0,
         peakInputTokens: 1000,
       },
@@ -241,10 +244,10 @@ describe("buildMarkdown", () => {
       "",
       "## Models in Session",
       "",
-      "| Provider | Model | Messages | Input | Output | Cache read | Cache write | Peak input | Cost |",
-      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-      "| anthropic | claude-3-5-sonnet | 8 | 6,000 | 3,000 | 1,000 | 500 | 7,000 | $1.25 |",
-      "| openai | gpt-4o | 2 | 1,000 | 500 | 0 | 0 | 1,000 | $0.00 |",
+      "| Provider | Model | Messages | Input | Output | Cache read | Cache write | Reasoning | Peak input | Cost |",
+      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+      "| anthropic | claude-3-5-sonnet | 8 | 6,000 | 3,000 | 1,000 | 500 | 0 | 7,000 | $1.25 |",
+      "| openai | gpt-4o | 2 | 1,000 | 500 | 0 | 0 | 0 | 1,000 | $0.00 |",
       "",
       "Model switches: 3",
       "",
@@ -255,11 +258,6 @@ describe("buildMarkdown", () => {
       "## Session cost",
       "",
       "$1.25",
-      "",
-      "## Token Composition",
-      "",
-      "Tool definitions: 800 tokens",
-      "Synthetic content: 200 tokens",
       "",
       "## Unusually Large Messages",
       "",
@@ -368,6 +366,31 @@ describe("buildMarkdown", () => {
     expect(out).not.toContain("## Raw Tool Definitions")
   })
 
+  it("never renders Token Composition in markdown even when tool/synthetic tokens exist", () => {
+    const data = makeData()
+    data.toolDefsTokens = 800
+    data.syntheticTokens = 200
+
+    const out = buildMarkdown(data)
+    expect(out).not.toContain("## Token Composition")
+    expect(out).not.toContain("Tool definitions:")
+    expect(out).not.toContain("Synthetic content:")
+    // The raw tool definitions section is unrelated and must remain.
+    expect(out).toContain("## Raw Tool Definitions")
+  })
+
+  it("renders a positive reasoning count in the model table", () => {
+    const data = makeData()
+    data.modelStats[0].reasoningTokens = 1234
+
+    const out = buildMarkdown(data)
+    expect(out).toContain(
+      "| anthropic | claude-3-5-sonnet | 8 | 6,000 | 3,000 | 1,000 | 500 | 1,234 | 7,000 | $1.25 |"
+    )
+    // Header gained the Reasoning column.
+    expect(out).toContain("| Cache write | Reasoning | Peak input | Cost |")
+  })
+
   it("shows a pending count when compaction.count exceeds measured", () => {
     const data = makeData()
     data.compaction = { count: 3, measured: 2, reductionTokens: 8000 }
@@ -473,6 +496,7 @@ describe("buildJson", () => {
         outputTokens: 3000,
         cacheRead: 1000,
         cacheWrite: 500,
+        reasoningTokens: 0,
         peakInputTokens: 7000,
         cost: 1.25,
       },
@@ -484,6 +508,7 @@ describe("buildJson", () => {
         outputTokens: 500,
         cacheRead: 0,
         cacheWrite: 0,
+        reasoningTokens: 0,
         peakInputTokens: 1000,
         cost: 0,
       },
@@ -585,16 +610,13 @@ describe("buildText", () => {
       "   3. bash  1,000 tokens",
       "",
       "Models in Session",
-      "  anthropic / claude-3-5-sonnet — 8 msgs · 6,000 tokens input · 3,000 tokens output · 1,000 cache read · 500 cache write · 7,000 tokens peak input · $1.25",
-      "  openai / gpt-4o — 2 msgs · 1,000 tokens input · 500 tokens output · 0 cache read · 0 cache write · 1,000 tokens peak input · $0.00",
+      "  anthropic / claude-3-5-sonnet — 8 msgs · 6,000 tokens input · 3,000 tokens output · 1,000 cache read · 500 cache write · 0 reasoning · 7,000 tokens peak input · $1.25",
+      "  openai / gpt-4o — 2 msgs · 1,000 tokens input · 500 tokens output · 0 cache read · 0 cache write · 0 reasoning · 1,000 tokens peak input · $0.00",
       "Model switches: 3",
       "",
       "Compactions: 2, -8,000 tokens",
       "",
       "Session cost: $1.25",
-      "",
-      "Tool definitions: 800 tokens",
-      "Synthetic content: 200 tokens",
       "",
       "Unusually Large Messages",
       "  User #2  3,000 tokens  (2.5x avg)",
@@ -616,6 +638,28 @@ describe("buildText", () => {
     expect(buildText(makeEmptyData())).toBe(
       "Analyze · Session sess-empty · 0 messages\nEstimated total: 0 tokens\n"
     )
+  })
+
+  it("never renders Token Composition in text and keeps reasoning in the model line", () => {
+    const data = makeData()
+    data.toolDefsTokens = 800
+    data.syntheticTokens = 200
+    data.modelStats[0].reasoningTokens = 1234
+
+    const out = buildText(data)
+    expect(out).not.toContain("Token Composition")
+    expect(out).not.toContain("Tool definitions:")
+    expect(out).not.toContain("Synthetic content:")
+    expect(out).toContain("1,234 reasoning")
+  })
+
+  it("keeps tool/synthetic token counters in the JSON export", () => {
+    const parsed = JSON.parse(buildJson(makeData())) as {
+      toolDefsTokens: number
+      syntheticTokens: number
+    }
+    expect(parsed.toolDefsTokens).toBe(800)
+    expect(parsed.syntheticTokens).toBe(200)
   })
 
   it("omits optional sections when absent and never renders markdown syntax", () => {
@@ -781,6 +825,7 @@ describe("buildAnalyzeExportData", () => {
         outputTokens: 3000,
         cacheRead: 1000,
         cacheWrite: 500,
+        reasoningTokens: 0,
         cost: 1.25,
         peakInputTokens: 7000,
       },
@@ -792,6 +837,7 @@ describe("buildAnalyzeExportData", () => {
         outputTokens: 500,
         cacheRead: 0,
         cacheWrite: 0,
+        reasoningTokens: 0,
         cost: 0,
         peakInputTokens: 1000,
       },

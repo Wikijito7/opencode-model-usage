@@ -1,6 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn } from "bun:test"
 import * as fs from "node:fs"
-import { withGuard, getGoAuth, fetchGoQuota, fetchQuotaInfo } from "@model-usage/quota"
+import {
+  withGuard,
+  getGoAuth,
+  getGoAuthCached,
+  clearGoAuthCache,
+  fetchGoQuota,
+  fetchQuotaInfo,
+} from "@model-usage/quota"
 
 // ─── Isolation ────────────────────────────────────────────────────────────────
 // The real `~/.local/share/opencode/auth.json` must never leak into the suite:
@@ -75,6 +82,7 @@ beforeEach(() => {
     savedEnv[key] = process.env[key]
   }
   clearEnv()
+  clearGoAuthCache()
 
   nowSpy = spyOn(Date, "now").mockImplementation(() => NOW)
   existsSpy = spyOn(fs, "existsSync").mockImplementation(() => false)
@@ -91,6 +99,7 @@ afterEach(() => {
   existsSpy.mockRestore()
   readSpy.mockRestore()
   nowSpy.mockRestore()
+  clearGoAuthCache()
   restoreEnv()
 })
 
@@ -279,6 +288,73 @@ describe("getGoAuth precedence", () => {
     stubAuthJson({ github: { type: "oauth", key: "gh" } })
 
     expect(getGoAuth()).toEqual({ type: "cookie", value: "cookie-value" })
+  })
+})
+
+// ─── getGoAuthCached (memoized credential lookup) ─────────────────────────────
+
+describe("getGoAuthCached", () => {
+  it("caches a miss so a hot render does not stat auth.json repeatedly", () => {
+    expect(getGoAuthCached()).toBeNull()
+    expect(existsSpy).toHaveBeenCalledTimes(1)
+
+    expect(getGoAuthCached()).toBeNull()
+    expect(existsSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it("caches a resolved credential without re-reading auth.json", () => {
+    stubAuthJson({ "opencode-go": { type: "api", key: "file-key" } })
+
+    expect(getGoAuthCached()).toEqual({ type: "bearer", value: "file-key" })
+    expect(readSpy).toHaveBeenCalledTimes(1)
+
+    expect(getGoAuthCached()).toEqual({ type: "bearer", value: "file-key" })
+    expect(readSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it("re-reads credentials once the 60s TTL has elapsed", () => {
+    let current = NOW
+    nowSpy.mockImplementation(() => current)
+
+    process.env.OPENCODE_GO_API_KEY = "first"
+    expect(getGoAuthCached()).toEqual({ type: "bearer", value: "first" })
+
+    process.env.OPENCODE_GO_API_KEY = "second"
+    // Inside the TTL the memoized value wins over the changed env.
+    expect(getGoAuthCached()).toEqual({ type: "bearer", value: "first" })
+
+    current += 60_000
+    expect(getGoAuthCached()).toEqual({ type: "bearer", value: "second" })
+  })
+
+  it("bypasses the cache when force is set", () => {
+    process.env.OPENCODE_GO_API_KEY = "first"
+    expect(getGoAuthCached()).toEqual({ type: "bearer", value: "first" })
+
+    process.env.OPENCODE_GO_API_KEY = "second"
+    expect(getGoAuthCached(true)).toEqual({ type: "bearer", value: "second" })
+  })
+
+  it("clearGoAuthCache drops the memoized value", () => {
+    process.env.OPENCODE_GO_API_KEY = "first"
+    expect(getGoAuthCached()).toEqual({ type: "bearer", value: "first" })
+
+    process.env.OPENCODE_GO_API_KEY = "second"
+    clearGoAuthCache()
+    expect(getGoAuthCached()).toEqual({ type: "bearer", value: "second" })
+  })
+
+  it("caches a miss and picks up credentials that appear after the TTL", () => {
+    let current = NOW
+    nowSpy.mockImplementation(() => current)
+
+    expect(getGoAuthCached()).toBeNull()
+
+    process.env.OPENCODE_GO_API_KEY = "late"
+    expect(getGoAuthCached()).toBeNull()
+
+    current += 60_000
+    expect(getGoAuthCached()).toEqual({ type: "bearer", value: "late" })
   })
 })
 

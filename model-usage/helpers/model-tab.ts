@@ -20,11 +20,12 @@ import type { ModelStat } from "./models"
  * reasoning from its SQL. Accepted edge case.
  */
 export function computeModelsTabLayout(stats: ModelStat[]): { sortedStats: ModelStat[]; totalModelTokens: number } {
-  const totalModelTokens = stats.reduce((acc, st) => acc + st.peakInputTokens + st.outputTokens, 0)
+  const modelTokens = (st: ModelStat) => st.peakInputTokens + (st.cacheWrite ?? 0) + st.outputTokens
+  const totalModelTokens = stats.reduce((acc, st) => acc + modelTokens(st), 0)
 
   const sortedStats = [...stats].sort((a, b) => {
-    const totalA = a.peakInputTokens + a.outputTokens
-    const totalB = b.peakInputTokens + b.outputTokens
+    const totalA = modelTokens(a)
+    const totalB = modelTokens(b)
     if (totalB !== totalA) return totalB - totalA
     if (b.msgCount !== a.msgCount) return b.msgCount - a.msgCount
     return `${a.providerID}/${a.modelID}`.localeCompare(`${b.providerID}/${b.modelID}`)

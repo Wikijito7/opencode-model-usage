@@ -6,7 +6,7 @@ export { MS_PER_DAY } from "./helpers/dates"
 // ─── Constants ───────────────────────────────────────────────────────────────
 
 export const CACHE_TTL_MS = 60_000
-export const CACHE_VERSION = 5
+export const CACHE_VERSION = 6
 export const PREFETCH_DELAY_MS = 100
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -14,9 +14,22 @@ export const PREFETCH_DELAY_MS = 100
 export interface CachePeriod {
   startMs: number
   endMs: number
+  /** Non-cached (billed) input tokens. */
   inputTokens: number
   outputTokens: number
+  /** Cache-read input tokens (cached input). */
+  cacheReadTokens: number
+  /** Cache-write input tokens. */
+  cacheWriteTokens: number
+  /** Reasoning tokens (a subset of output for most providers). */
+  reasoningTokens: number
   totalCost: number
+  /**
+   * Accounting-model version this period was aggregated with. Missing on
+   * periods migrated/zero-filled by an older plugin; see `ACCOUNTING_VERSION`
+   * in `usage-domain.ts`.
+   */
+  accountingVersion?: number
   messageCount: number | null
   sessionCount: number | null
   change: number | null
@@ -56,6 +69,9 @@ function loadDiskCache() {
       const data = JSON.parse(raw)
       if (data.version === CACHE_VERSION && data.months) {
         usageCache = { ...data, earliestTs: typeof data.earliestTs === "number" ? data.earliestTs : null } as UsageCache
+      } else if (data.version === 5 && data.months) {
+        usageCache = migrateV5Cache(data)
+        saveDiskCache() // persist migration immediately
       } else if (data.version === 4 && data.months) {
         usageCache = migrateV4Cache(data)
         saveDiskCache() // persist migration immediately
@@ -79,6 +95,42 @@ function saveDiskCache() {
 }
 
 // ─── Public functions ────────────────────────────────────────────────────────
+
+function fillNumber(target: Record<string, any>, key: string): void {
+  if (typeof target[key] !== "number") target[key] = 0
+}
+
+function normalizeUsageModels(models: any[] | null | undefined): void {
+  if (!Array.isArray(models)) return
+  for (const m of models) {
+    if (!m || typeof m !== "object") continue
+    fillNumber(m, "totalCacheRead")
+    fillNumber(m, "totalCacheWrite")
+    fillNumber(m, "totalReasoning")
+  }
+}
+
+/**
+ * Backfill the cache-accounting fields introduced in CACHE_VERSION 6.
+ *
+ * Older snapshots only tracked input/output, so every new counter starts at
+ * zero. Mutates the cloned structure in place; callers pass a deep clone.
+ */
+function normalizeCacheAccounting(months: Record<string, any>): void {
+  const visit = (period: any) => {
+    if (!period || typeof period !== "object") return
+    fillNumber(period, "cacheReadTokens")
+    fillNumber(period, "cacheWriteTokens")
+    fillNumber(period, "reasoningTokens")
+    // A migrated period was only zero-filled, never recomputed from raw rows;
+    // drop any accounting stamp so the dialog queues it for a real rescan.
+    delete period.accountingVersion
+    normalizeUsageModels(period.models)
+    if (Array.isArray(period.weeks)) for (const w of period.weeks) visit(w)
+    if (Array.isArray(period.days)) for (const d of period.days) visit(d)
+  }
+  for (const key of Object.keys(months)) visit(months[key])
+}
 
 export function migrateV2Cache(data: any): UsageCache {
   const cloned = JSON.parse(JSON.stringify(data))
@@ -118,12 +170,14 @@ export function migrateV2Cache(data: any): UsageCache {
       }
     }
   }
+  normalizeCacheAccounting(months)
   return { version: CACHE_VERSION, months, earliestTs: null }
 }
 
 export function migrateV3Cache(data: any): UsageCache {
   const cloned = JSON.parse(JSON.stringify(data))
   const months = cloned.months || {}
+  normalizeCacheAccounting(months)
   return { version: CACHE_VERSION, months, earliestTs: null }
 }
 
@@ -154,6 +208,19 @@ export function migrateV4Cache(data: any): UsageCache {
       }
     }
   }
+  normalizeCacheAccounting(months)
+  return {
+    version: CACHE_VERSION,
+    months,
+    earliestTs: typeof data.earliestTs === "number" ? data.earliestTs : null,
+  }
+}
+
+/** v5 → v6: add cache-accounting fields (zero-filled). */
+export function migrateV5Cache(data: any): UsageCache {
+  const cloned = JSON.parse(JSON.stringify(data))
+  const months = cloned.months || {}
+  normalizeCacheAccounting(months)
   return {
     version: CACHE_VERSION,
     months,
@@ -189,14 +256,23 @@ export function getPrevMonthStartMs(ms: number): number {
   return Date.UTC(y, m, 1)
 }
 
+function periodTokenTotal(period: CachePeriod): number {
+  return (
+    (period.inputTokens ?? 0) +
+    (period.outputTokens ?? 0) +
+    (period.cacheReadTokens ?? 0) +
+    (period.cacheWriteTokens ?? 0)
+  )
+}
+
 export function updateMonthCache(period: CachePeriod) {
   const key = String(period.startMs)
 
   const prevMonthStartMs = getPrevMonthStartMs(period.startMs)
   const prevEntry = usageCache.months[String(prevMonthStartMs)]
   if (prevEntry) {
-    const prevTotal = prevEntry.inputTokens + prevEntry.outputTokens
-    const currTotal = period.inputTokens + period.outputTokens
+    const prevTotal = periodTokenTotal(prevEntry)
+    const currTotal = periodTokenTotal(period)
     if (prevTotal > 0) {
       period.change = Math.round(((currTotal - prevTotal) / prevTotal) * 100)
     }
@@ -206,8 +282,8 @@ export function updateMonthCache(period: CachePeriod) {
     const firstWeek = period.weeks[0]
     if (firstWeek.change === null && prevEntry?.weeks?.length) {
       const lastWeek = prevEntry.weeks[prevEntry.weeks.length - 1]
-      const lastWeekTotal = lastWeek.inputTokens + lastWeek.outputTokens
-      const firstWeekTotal = firstWeek.inputTokens + firstWeek.outputTokens
+      const lastWeekTotal = periodTokenTotal(lastWeek)
+      const firstWeekTotal = periodTokenTotal(firstWeek)
       if (lastWeekTotal > 0) {
         firstWeek.change = Math.round(((firstWeekTotal - lastWeekTotal) / lastWeekTotal) * 100)
       }
@@ -223,8 +299,8 @@ export function updateMonthCache(period: CachePeriod) {
   const nextMonthStartMs = Date.UTC(nextYear, nextMonth, 1)
   const nextEntry = usageCache.months[String(nextMonthStartMs)]
   if (nextEntry) {
-    const currTotal = period.inputTokens + period.outputTokens
-    const nextTotal = nextEntry.inputTokens + nextEntry.outputTokens
+    const currTotal = periodTokenTotal(period)
+    const nextTotal = periodTokenTotal(nextEntry)
     if (currTotal > 0) {
       nextEntry.change = Math.round(((nextTotal - currTotal) / currTotal) * 100)
     }
