@@ -1014,19 +1014,24 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
 
                   const summary = (
                     <>
-                      {/* Token Total is billed; the $ figure stays the provider-
-                          reported cost, which includes cache-price weighting.
-                          The two intentionally use different bases. */}
+                      {/* User-priority order: BILLED Total first with the
+                          period delta on its right side, then the breakdown
+                          (billed input, billed output, reasoning, cache
+                          block), the cache-inclusive reconciliation, and the
+                          projection last. Token Total is billed; the $
+                          figure stays the provider-reported cost, which
+                          includes cache-price weighting. The two intentionally
+                          use different bases. */}
                       <text fg={fg}>Total: {fmt(billedTokens)} tokens{hasCost ? ` (${fmtCost(totalCost)})` : ""}{(() => {
                         const d = diffInfo()
                         if (d.text === "\u2014") return ""
                         return `  ${d.arrow} ${d.text}`
                       })()}</text>
-                      <text fg={muted}>  {"\u2191"} Billed input: {fmt(totalInput)} tokens</text>
-                      <text fg={muted}>  {"\u25ce"} Cached read:  {fmt(totalCacheRead ?? 0)} tokens</text>
-                      <text fg={muted}>  {"\u270e"} Cache write:  {fmt(totalCacheWrite ?? 0)} tokens</text>
-                      <text fg={muted}>  {"\u2726"} Reasoning:    {fmt(totalReasoning ?? 0)} tokens</text>
-                      <text fg={muted}>  {"\u2193"} Output:       {fmt(totalOutput)} tokens</text>
+                      <text fg={muted}>  {"\u2191"} Billed input:  {fmt(totalInput)} tokens</text>
+                      <text fg={muted}>  {"\u2193"} Billed output: {fmt(totalOutput)} tokens</text>
+                      <text fg={muted}>  {"\u2726"} Reasoning:     {fmt(totalReasoning ?? 0)} tokens</text>
+                      <text fg={muted}>  {"\u25ce"} Cached read:   {fmt(totalCacheRead ?? 0)} tokens</text>
+                      <text fg={muted}>  {"\u270e"} Cache write:   {fmt(totalCacheWrite ?? 0)} tokens</text>
                       {/* Secondary reconciliation line: per-model rows report
                           raw (cache-inclusive) counts, so this is the total
                           they sum to. The primary Total above stays billed. */}

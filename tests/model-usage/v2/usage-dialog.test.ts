@@ -236,6 +236,22 @@ function collectText(node: unknown, out: string[] = []): string[] {
   return out
 }
 
+/**
+ * Assert that the collected text chunks contain each needle and that the
+ * needles appear in the given relative order. Used for the summary line order,
+ * which is aligned with the sidebar's short-label order.
+ */
+function assertLinesInOrder(lines: string[], needles: string[]) {
+  const positions = needles.map((needle) => {
+    const index = lines.findIndex((line) => line.includes(needle))
+    expect(index).toBeGreaterThanOrEqual(0)
+    return index
+  })
+  for (let i = 1; i < positions.length; i++) {
+    expect(positions[i]).toBeGreaterThan(positions[i - 1])
+  }
+}
+
 function monthRow(
   providerID: string,
   modelID: string,
@@ -403,15 +419,98 @@ describe("usage total accounting", () => {
       expect(text).not.toContain("Total: 470 tokens")
 
       // Every component has its own line.
-      expect(text).toContain("Billed input: 100 tokens")
+      expect(text).toMatch(/Billed input:\s+100 tokens/)
+      expect(text).toMatch(/Billed output:\s+50 tokens/)
+      expect(text).toMatch(/Reasoning:\s+10 tokens/)
       expect(text).toMatch(/Cached read:\s+300 tokens/)
       expect(text).toMatch(/Cache write:\s+20 tokens/)
-      expect(text).toMatch(/Reasoning:\s+10 tokens/)
-      expect(text).toMatch(/Output:\s+50 tokens/)
 
       // Secondary Σ line reconciles the raw cache-inclusive total the model
       // rows sum to (100 + 50 + 300 + 20 = 470).
       expect(text).toContain("Σ Total incl. cache: 470 tokens")
+
+      // User-priority order: billed Total first, then its breakdown in
+      // sidebar order (↑ billed input, ↓ billed output, ✦ reasoning, ◎ cached
+      // read, ✎ cache write), then the Σ reconciliation line.
+      assertLinesInOrder(collectText(h.getTree()), [
+        "Total:",
+        "Billed input:",
+        "Billed output:",
+        "Reasoning:",
+        "Cached read:",
+        "Cache write:",
+        "Total incl. cache:",
+      ])
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+
+  it("renders the period Δ inline on the billed Total line", async () => {
+    // Previous month's billed total (50 + 50 = 100) so the delta is real:
+    // current July billed 150 vs previous 100 → +50%.
+    cacheState.monthCache.set(JUNE, {
+      startMs: JUNE,
+      endMs: JULY,
+      inputTokens: 50,
+      outputTokens: 50,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalCost: 0,
+      messageCount: 5,
+      sessionCount: 1,
+      change: null,
+      lastUpdated: NOW,
+      weeks: null,
+      days: null,
+      models: [],
+    })
+    dbState.rawRows = [monthRow("anthropic", "claude", 100, 50, 0.25)]
+    const h = makeHarness()
+    try {
+      await h.run()
+      const lines = collectText(h.getTree())
+      const text = lines.join("")
+
+      // The delta is appended to the billed Total itself (right side), so the
+      // main Total line is exact: token count, provider cost and period change.
+      expect(text).toContain("Total: 150 tokens ($0.25)  ▲ +50%")
+      // It is not promoted to its own standalone line.
+      expect(text).not.toContain("Δ vs previous:")
+
+      assertLinesInOrder(lines, [
+        "Total:",
+        "Cache write:",
+        "Total incl. cache:",
+        "on pace:",
+      ])
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+
+  it("renders the on-pace projection after the Σ reconciliation line", async () => {
+    dbState.rawRows = [
+      monthRow("anthropic", "claude", 100, 50, 0.25),
+    ]
+    const h = makeHarness()
+    try {
+      await h.run()
+      const lines = collectText(h.getTree())
+      const text = lines.join("")
+
+      // Current month at NOW (15 July 2026): 0.25 / 15 * 31 ≈ 0.52.
+      expect(text).toContain("on pace: $0.52 by end of month")
+
+      // The projection is the last summary line, below the Σ reconciliation.
+      assertLinesInOrder(lines, [
+        "Total:",
+        "Total incl. cache:",
+        "on pace:",
+      ])
     } finally {
       h.close()
       h.restore()
@@ -445,7 +544,11 @@ describe("usage total accounting", () => {
       await h.run()
       const text = collectText(h.getTree()).join("")
 
+      // No cached previous period → no delta suffix; the main Total stays
+      // exactly token count + provider cost.
       expect(text).toContain("Total: 150 tokens ($0.25)")
+      expect(text).not.toContain("▲")
+      expect(text).not.toContain("▼")
       expect(text).toContain("Σ Total incl. cache: 450 tokens")
     } finally {
       h.close()
