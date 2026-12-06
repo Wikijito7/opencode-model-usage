@@ -42,6 +42,7 @@ export interface AnalyzeExportModelStat {
   outputTokens: number
   cacheRead: number
   cacheWrite: number
+  reasoningTokens?: number
   cost: number
   peakInputTokens: number
 }
@@ -201,13 +202,14 @@ export function buildMarkdown(data: AnalyzeExportData): string {
   if (data.modelStats.length > 0) {
     lines.push("## Models in Session")
     lines.push("")
-    lines.push("| Provider | Model | Messages | Input | Output | Cache read | Cache write | Peak input | Cost |")
-    lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.push("| Provider | Model | Messages | Input | Output | Cache read | Cache write | Reasoning | Peak input | Cost |")
+    lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for (const m of data.modelStats) {
       lines.push(
         `| ${escapeMarkdownCell(m.providerID)} | ${escapeMarkdownCell(m.modelID)} | ${m.msgCount} | ` +
           `${formatThousands(m.inputTokens)} | ${formatThousands(m.outputTokens)} | ` +
           `${formatThousands(m.cacheRead)} | ${formatThousands(m.cacheWrite)} | ` +
+          `${formatThousands(m.reasoningTokens ?? 0)} | ` +
           `${formatThousands(m.peakInputTokens)} | ${formatCost(m.cost)} |`
       )
     }
@@ -234,15 +236,6 @@ export function buildMarkdown(data: AnalyzeExportData): string {
     lines.push(`## Session cost`)
     lines.push("")
     lines.push(formatCost(data.sessionCost))
-    lines.push("")
-  }
-
-  // ── Tool defs / synthetic tokens ──────────────────────────────────────────
-  if (data.toolDefsTokens > 0 || data.syntheticTokens > 0) {
-    lines.push("## Token Composition")
-    lines.push("")
-    lines.push(`Tool definitions: ${formatTokens(data.toolDefsTokens)}`)
-    lines.push(`Synthetic content: ${formatTokens(data.syntheticTokens)}`)
     lines.push("")
   }
 
@@ -312,6 +305,7 @@ export function buildJson(data: AnalyzeExportData): string {
         outputTokens: m.outputTokens,
         cacheRead: m.cacheRead,
         cacheWrite: m.cacheWrite,
+        reasoningTokens: m.reasoningTokens ?? 0,
         peakInputTokens: m.peakInputTokens,
         cost: round2(m.cost),
       })),
@@ -374,6 +368,7 @@ export function buildText(data: AnalyzeExportData): string {
         `  ${m.providerID} / ${m.modelID} — ${m.msgCount} msgs · ` +
           `${formatTokens(m.inputTokens)} input · ${formatTokens(m.outputTokens)} output · ` +
           `${formatThousands(m.cacheRead)} cache read · ${formatThousands(m.cacheWrite)} cache write · ` +
+          `${formatThousands(m.reasoningTokens ?? 0)} reasoning · ` +
           `${formatTokens(m.peakInputTokens)} peak input · ${formatCost(m.cost)}`
       )
     }
@@ -393,12 +388,6 @@ export function buildText(data: AnalyzeExportData): string {
 
   if (data.sessionCost > 0) {
     lines.push(`Session cost: ${formatCost(data.sessionCost)}`)
-    lines.push("")
-  }
-
-  if (data.toolDefsTokens > 0 || data.syntheticTokens > 0) {
-    lines.push(`Tool definitions: ${formatTokens(data.toolDefsTokens)}`)
-    lines.push(`Synthetic content: ${formatTokens(data.syntheticTokens)}`)
     lines.push("")
   }
 
@@ -493,6 +482,7 @@ function mapModelStat(m: ModelStat): AnalyzeExportModelStat {
     outputTokens: m.outputTokens,
     cacheRead: m.cacheRead,
     cacheWrite: m.cacheWrite,
+    reasoningTokens: m.reasoningTokens ?? 0,
     cost: m.cost,
     peakInputTokens: m.peakInputTokens,
   }

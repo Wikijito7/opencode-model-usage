@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import { aggregateModelStats, costPerMillion, sortModels } from "@model-usage/helpers/models"
+import { aggregateModelStats, costPerMillion, modelTokenTotal, sortModels } from "@model-usage/helpers/models"
 import type { ModelSortKey, ModelUsageRecord, ModelStat } from "@model-usage/helpers/models"
 import { countModelSwitches, computeModelsTabLayout } from "@model-usage/helpers/model-tab"
 import type { ModelUsage } from "@model-usage/types"
@@ -36,9 +36,11 @@ describe("aggregateModelStats", () => {
         outputTokens: 200,
         cacheRead: 50,
         cacheWrite: 10,
+        reasoningTokens: 0,
         cost: 0.0015,
         visibleOutputTokens: 150,
         peakInputTokens: 150,
+        lastCallRawPromptTokens: undefined,
       },
     ])
   })
@@ -90,9 +92,11 @@ describe("aggregateModelStats", () => {
         outputTokens: 550,
         cacheRead: 70,
         cacheWrite: 10,
+        reasoningTokens: 0,
         cost: 0.004,
         visibleOutputTokens: 230,
         peakInputTokens: 220,
+        lastCallRawPromptTokens: undefined,
       },
     ])
   })
@@ -149,9 +153,11 @@ describe("aggregateModelStats", () => {
       outputTokens: 200,
       cacheRead: 50,
       cacheWrite: 10,
+      reasoningTokens: 0,
       cost: 0.0015,
       visibleOutputTokens: 150,
       peakInputTokens: 150,
+      lastCallRawPromptTokens: undefined,
     })
 
     expect(openaiGpt4o).toEqual({
@@ -162,9 +168,11 @@ describe("aggregateModelStats", () => {
       outputTokens: 400,
       cacheRead: 0,
       cacheWrite: 0,
+      reasoningTokens: 0,
       cost: 0.005,
       visibleOutputTokens: 250,
       peakInputTokens: 300,
+      lastCallRawPromptTokens: undefined,
     })
 
     expect(openaiGpt4oMini).toEqual({
@@ -175,9 +183,11 @@ describe("aggregateModelStats", () => {
       outputTokens: 20,
       cacheRead: 0,
       cacheWrite: 0,
+      reasoningTokens: 0,
       cost: 0.0001,
       visibleOutputTokens: 15,
       peakInputTokens: 10,
+      lastCallRawPromptTokens: undefined,
     })
   })
 
@@ -206,6 +216,7 @@ describe("aggregateModelStats", () => {
         outputTokens: 0,
         cacheRead: 0,
         cacheWrite: 0,
+        reasoningTokens: 0,
         cost: 0,
         visibleOutputTokens: 0,
         peakInputTokens: 0,
@@ -452,6 +463,7 @@ describe("aggregateModelStats", () => {
         outputTokens: 450, // 200 + 250
         cacheRead: 110, // 50 + 60
         cacheWrite: 30, // 10 + 20
+        reasoningTokens: 0,
         cost: 0.0035, // 0.0015 + 0.002
         visibleOutputTokens: 310, // 150 + 160
         lastCallRawPromptTokens: 35000, // last wins!
@@ -623,6 +635,7 @@ describe("aggregateModelStats", () => {
         outputTokens: 300,
         cacheRead: 70,
         cacheWrite: 15,
+        reasoningTokens: 0,
         cost: 0.0020,
         visibleOutputTokens: 230,
         lastCallRawPromptTokens: 25000, // retains prior value
@@ -768,12 +781,23 @@ describe("computeModelsTabLayout", () => {
 // ─── costPerMillion ──────────────────────────────────────────────────────────
 
 describe("costPerMillion", () => {
-  const mk = (providerID: string, modelID: string, totalCost: number, totalInput: number, totalOutput: number): ModelUsage => ({
+  const mk = (
+    providerID: string,
+    modelID: string,
+    totalCost: number,
+    totalInput: number,
+    totalOutput: number,
+    totalCacheRead = 0,
+    totalCacheWrite = 0,
+  ): ModelUsage => ({
     providerID,
     modelID,
     totalCost,
     totalInput,
     totalOutput,
+    totalCacheRead,
+    totalCacheWrite,
+    totalReasoning: 0,
   })
 
   it("computes cost per million tokens using the correct formula", () => {
@@ -800,17 +824,72 @@ describe("costPerMillion", () => {
     // (0.001 / 200) * 1_000_000 = 5
     expect(costPerMillion(mk("openai", "gpt-4o", 0.001, 100, 100))).toBe(5)
   })
+
+  it("includes cache read/write tokens in the denominator", () => {
+    // totalCost=3, total = 600 input + 400 output + 500 read + 500 write = 2000
+    // (3 / 2000) * 1_000_000 = 1500 (not 3000 when cache is ignored)
+    expect(costPerMillion(mk("anthropic", "claude", 3, 600, 400, 500, 500))).toBe(1500)
+  })
+
+  it("returns null when input, output, and cache tokens are all zero", () => {
+    expect(costPerMillion(mk("anthropic", "claude", 3, 0, 0, 0, 0))).toBeNull()
+  })
+})
+
+// ─── modelTokenTotal ─────────────────────────────────────────────────────────
+
+describe("modelTokenTotal", () => {
+  const mk = (totalInput: number, totalOutput: number, totalCacheRead = 0, totalCacheWrite = 0): ModelUsage => ({
+    providerID: "p",
+    modelID: "m",
+    totalCost: 0,
+    totalInput,
+    totalOutput,
+    totalCacheRead,
+    totalCacheWrite,
+    totalReasoning: 0,
+  })
+
+  it("sums billed input + output + cache read + cache write", () => {
+    expect(modelTokenTotal(mk(100, 50, 30, 20))).toBe(200)
+  })
+
+  it("excludes reasoning (it overlaps output on most providers)", () => {
+    const model = { ...mk(100, 50, 30, 20), totalReasoning: 999 }
+    expect(modelTokenTotal(model)).toBe(200)
+  })
+
+  it("treats missing/undefined cache fields as zero", () => {
+    const model = {
+      totalInput: 100,
+      totalOutput: 50,
+      totalCacheRead: undefined as unknown as number,
+      totalCacheWrite: undefined as unknown as number,
+    }
+    expect(modelTokenTotal(model)).toBe(150)
+  })
 })
 
 // ─── sortModels ──────────────────────────────────────────────────────────────
 
 describe("sortModels", () => {
-  const mk = (providerID: string, modelID: string, totalCost: number, totalInput: number, totalOutput: number): ModelUsage => ({
+  const mk = (
+    providerID: string,
+    modelID: string,
+    totalCost: number,
+    totalInput: number,
+    totalOutput: number,
+    totalCacheRead = 0,
+    totalCacheWrite = 0,
+  ): ModelUsage => ({
     providerID,
     modelID,
     totalCost,
     totalInput,
     totalOutput,
+    totalCacheRead,
+    totalCacheWrite,
+    totalReasoning: 0,
   })
 
   it("sorts descending by (totalInput + totalOutput) for key \"tokens\"", () => {
@@ -826,6 +905,17 @@ describe("sortModels", () => {
     expect(result[0].totalInput + result[0].totalOutput).toBe(1900)
     expect(result[1].totalInput + result[1].totalOutput).toBe(600)
     expect(result[2].totalInput + result[2].totalOutput).toBe(150)
+  })
+
+  it("sorts by the raw total including cache read/write for key \"tokens\"", () => {
+    const models: ModelUsage[] = [
+      // 150 raw tokens, no cache.
+      mk("a", "low", 0.01, 100, 50),
+      // 100 raw tokens, but 900 cache → 1000 raw total, ranks first.
+      mk("b", "cache-heavy", 0.01, 10, 90, 500, 400),
+    ]
+    const result = sortModels(models, "tokens")
+    expect(result.map(m => m.modelID)).toEqual(["cache-heavy", "low"])
   })
 
   it("sorts descending by totalCost for key \"cost\", independent of tokens", () => {

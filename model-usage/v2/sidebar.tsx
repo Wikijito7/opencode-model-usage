@@ -8,55 +8,103 @@
  * math lives in the pure `sidebar-domain` module.
  *
  * Cost estimation + provider quota (GitHub Copilot, opencode-go) are unchanged
- * from v1 apart from the data source. Quota refreshes on an interval and on
- * session compaction, mirroring the v1 behaviour.
+ * from v1 apart from the data source. Quota lives in the module-level
+ * `quota-store` (SWR + TTL + single-flight + one global interval) so switching
+ * sessions no longer drops the cache and refetches on every mount.
  */
 
 import type { Plugin } from "@opencode/plugin/tui"
 import type { WlibHost } from "../wlib/src/host/types"
 import type { SemanticThemePalette, ThemeColorValue } from "../wlib/src/core/theme"
-import { createMemo, createSignal, onCleanup, onMount } from "solid-js"
-import type { CopilotQuotaInfo, GoQuotaBar, GoQuotaInfo } from "../types"
+import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js"
+import type { GoQuotaBar } from "../types"
 import { log as logFn } from "../helpers/debug"
 import { isCopilotModel, isOpencodeGoModel, buildUsageHeaderLabel, type ActiveModelInfo } from "../helpers/model"
 import { buildProgressBar, getQuotaLabel, formatDuration } from "../helpers/format"
 import { projectBurnRate, MIN_ELAPSED_DAYS } from "../helpers/projection"
 import { getDaysInMonth, getDayOfMonth, getMonthEndLabel } from "../helpers/dates"
-import { fetchQuotaInfo, fetchGoQuota, getGoAuth, withGuard } from "../quota"
 import { PLUGIN_VERSION } from "../version"
-import { toLegacyMessages } from "./message-adapter"
 import {
+  quotaInfo,
+  quotaLoading,
+  quotaError,
+  goQuota,
+  goQuotaLoading,
+  goQuotaError,
+  goAuthAvailable,
+  setActiveQuotaKind,
+  refreshCopilotQuota,
+  refreshGoQuota,
+  retainQuotaRefresh,
+  QUOTA_EVENT_MIN_INTERVAL_MS,
+} from "./quota-store"
+import {
+  EMPTY_SIDEBAR_TOTALS,
   toPricing,
-  computeSidebarTotals,
+  buildPricingLookup,
+  computeV2SidebarTotals,
   sumSidebarTotals,
   getUsageThemeColor,
   getProjectionThemeColor,
+  type PricingLookup,
   type SidebarTotals,
   type UsageStatusColors,
 } from "./sidebar-domain"
 
 const log = logFn
 
-const QUOTA_REFRESH_MS = 5 * 60 * 1000
-const QUOTA_EVENT_MIN_INTERVAL_MS = 2 * 60 * 1000 // min gap between event-driven fetches
+/** How often the (cheap) telemetry fingerprint may trigger a totals rebuild. */
+const TOTALS_THROTTLE_MS = 200
 
 log(`=== usage-sidebar(v2) v${PLUGIN_VERSION} loaded ===`)
 
-/** Resolve the active model for display: session model → prompt model → last assistant. */
+/**
+ * Parse a v1-style `provider/model` config string.
+ *
+ * v2's plugin `Context` intentionally does not expose the merged config, so
+ * config.model is read defensively: a future host that adds it gets the v1
+ * precedence for free. When it is unavailable, the session's own model is the
+ * authoritative source (better than v1 for historical sessions).
+ */
+function parseConfigModel(ref: unknown): ActiveModelInfo | null {
+  if (typeof ref !== "string") return null
+  const trimmed = ref.trim()
+  if (trimmed.length === 0) return null
+  const slash = trimmed.indexOf("/")
+  if (slash > 0) {
+    return { providerID: trimmed.slice(0, slash), modelID: trimmed.slice(slash + 1) }
+  }
+  return { providerID: null, modelID: trimmed }
+}
+
+/**
+ * Resolve the active model for display.
+ *
+ * Precedence: (defensive) config.model → session.model → prompt model → last
+ * assistant message. v1 gave config.model top priority; v2 has no config on the
+ * context, so session.model is used instead of the old last-assistant fallback
+ * (a subagent/resumed session's model is more accurate than its transcript).
+ */
 function getActiveModel(
   context: Plugin.Context,
   sessionID: string,
 ): ActiveModelInfo | null {
   try {
+    const config = (context as Plugin.Context & { config?: { model?: string } }).config
+    const fromConfig = parseConfigModel(config?.model)
+    if (fromConfig) return fromConfig
+
     const session = context.data.session.get(sessionID)
     const sessionModel = session?.model
     if (sessionModel) {
       return { providerID: sessionModel.providerID, modelID: sessionModel.id }
     }
+
     const prompt = context.ui.model.current()
     if (prompt) {
       return { providerID: prompt.providerID, modelID: prompt.modelID }
     }
+
     const messages = context.data.session.message.list(sessionID) ?? []
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i] as { type?: string; model?: { providerID: string; id: string } }
@@ -70,70 +118,11 @@ function getActiveModel(
   return null
 }
 
-// ─── Quota fetching hook ──────────────────────────────────────────────────────
-
-function useQuotaFetching(props: {
-  githubToken: string
-  hasToken: boolean
-  currentModel: () => string | null
-  currentProvider: () => string | null
-}) {
-  const [quotaInfo, setQuotaInfo] = createSignal<CopilotQuotaInfo | null>(null)
-  const [quotaLoading, setQuotaLoading] = createSignal<boolean>(false)
-  const [goQuota, setGoQuota] = createSignal<GoQuotaInfo | null>(null)
-  const [goQuotaLoading, setGoQuotaLoading] = createSignal(false)
-
-  let lastQuotaFetchAt = 0
-
-  const guardedFetchQuota = withGuard(async () => {
-    if (!props.hasToken) {
-      log("fetchQuota: no GITHUB_TOKEN set")
-      setQuotaInfo(null)
-      setQuotaLoading(false)
-      return
-    }
-    lastQuotaFetchAt = Date.now()
-    if (!quotaInfo()) setQuotaLoading(true)
-    try {
-      const info = await fetchQuotaInfo(props.githubToken)
-      setQuotaInfo(info)
-    } finally {
-      setQuotaLoading(false)
-    }
-  })
-
-  const guardedFetchGoQuota = withGuard(async () => {
-    setGoQuotaLoading(true)
-    try {
-      const info = await fetchGoQuota()
-      setGoQuota(info)
-    } finally {
-      setGoQuotaLoading(false)
-    }
-  })
-
-  const isCopilotActive = createMemo(() => isCopilotModel(props.currentModel() ?? "") || isCopilotModel(props.currentProvider() ?? ""))
-  const isOpenCodeGoActive = createMemo(() => isOpencodeGoModel(props.currentModel() ?? "") || isOpencodeGoModel(props.currentProvider() ?? ""))
-
-  const refreshInterval = setInterval(() => {
-    if (isCopilotActive()) guardedFetchQuota()
-  }, QUOTA_REFRESH_MS)
-
-  const goRefreshInterval = setInterval(() => {
-    if (isOpenCodeGoActive()) guardedFetchGoQuota()
-  }, QUOTA_REFRESH_MS)
-
-  onCleanup(() => {
-    clearInterval(refreshInterval)
-    clearInterval(goRefreshInterval)
-  })
-
-  return {
-    quotaInfo, quotaLoading, goQuota, goQuotaLoading,
-    fetchQuota: guardedFetchQuota,
-    fetchGoQuotaGuarded: guardedFetchGoQuota,
-    getLastQuotaFetchAt: () => lastQuotaFetchAt,
-    isCopilotActive, isOpenCodeGoActive,
+function safeRoot(context: Plugin.Context, sessionID: string): string {
+  try {
+    return context.data.session.root(sessionID)
+  } catch {
+    return sessionID
   }
 }
 
@@ -179,72 +168,187 @@ function GoQuotaWindow(props: { label: string; bar: GoQuotaBar | null; muted: Th
   )
 }
 
-function UsageSidebar(props: { context: Plugin.Context; host: WlibHost<SemanticThemePalette>; session_id: string }) {
+export interface UsageSidebarProps {
+  context: Plugin.Context
+  host: WlibHost<SemanticThemePalette>
+  session_id: string
+  /**
+   * Authoritative family totals from the persistent-message DB, injected by
+   * `sidebar-data.tsx` (stale-while-revalidate). When set, the sidebar renders
+   * these instead of aggregating the in-memory `message.list` window (which
+   * only holds the newest ~20 messages). A plain value or a Solid accessor is
+   * accepted; `null`/omitted — including the first paint before the deferred
+   * DB refresh lands — falls back to the in-memory aggregation below.
+   */
+  familyTotals?: SidebarTotals | (() => SidebarTotals | null) | null
+}
+
+function readInjectedTotals(value: UsageSidebarProps["familyTotals"]): SidebarTotals | null {
+  if (typeof value === "function") return value()
+  return value ?? null
+}
+
+function UsageSidebar(props: UsageSidebarProps) {
   log("UsageSidebar(v2): rendering! session_id:", props.session_id)
-  const githubToken = process.env.GITHUB_TOKEN ?? ""
-  const hasToken = !!githubToken
-  const hasGoAuth = getGoAuth() !== null
 
   const activeModelInfo = createMemo(() => getActiveModel(props.context, props.session_id))
   const currentModel = createMemo(() => activeModelInfo()?.modelID ?? null)
+  const currentProvider = createMemo(() => activeModelInfo()?.providerID ?? null)
 
-  // Per-session token/cost totals recomputed reactively from the v2 data API.
-  const totals = createMemo<SidebarTotals>(() => {
-    const pricing = toPricing(props.context.data.location.model.list(props.context.location))
+  const isCopilotActive = createMemo(
+    () => isCopilotModel(currentModel() ?? "") || isCopilotModel(currentProvider() ?? ""),
+  )
+  const isOpenCodeGoActive = createMemo(
+    () => isOpencodeGoModel(currentModel() ?? "") || isOpencodeGoModel(currentProvider() ?? ""),
+  )
+
+  // Pricing is rebuilt only when the location's model catalog changes, never
+  // per streaming delta. The lookup is a Map so per-message resolution is O(1).
+  const pricing = createMemo<PricingLookup>(() =>
+    buildPricingLookup(toPricing(props.context.data.location.model.list(props.context.location))),
+  )
+
+  const familyIDs = createMemo(() => {
     const family = props.context.data.session.family(props.session_id)
-    const ids = family.length > 0 ? family : [props.session_id]
-    const perSession = ids.map((id) =>
-      computeSidebarTotals(toLegacyMessages(props.context.data.session.message.list(id) ?? []), pricing),
-    )
-    return sumSidebarTotals(perSession)
+    return family.length > 0 ? family : [props.session_id]
   })
 
-  const {
-    quotaInfo, quotaLoading, goQuota, goQuotaLoading,
-    fetchQuota, fetchGoQuotaGuarded,
-    getLastQuotaFetchAt,
-    isCopilotActive, isOpenCodeGoActive,
-  } = useQuotaFetching({
-    githubToken,
-    hasToken,
-    currentModel,
-    currentProvider: () => activeModelInfo()?.providerID ?? null,
+  /**
+   * Cheap reactive fingerprint of everything that can change the totals.
+   *
+   * Streaming text/tool deltas mutate a message's `content`, which totals do
+   * not read; only token/cost numbers, the per-message model identity (pricing
+   * input) and the message count are touched here. This keeps the expensive
+   * aggregation from re-running on every delta.
+   */
+  const totalsFingerprint = createMemo(() => {
+    let count = 0
+    let input = 0
+    let output = 0
+    let read = 0
+    let write = 0
+    let cost = 0
+    const modelKeys: string[] = []
+    for (const id of familyIDs()) {
+      const messages = props.context.data.session.message.list(id) ?? []
+      count += messages.length
+      for (const raw of messages) {
+        if (!raw || typeof raw !== "object") continue
+        const m = raw as {
+          type?: string
+          tokens?: { input?: number; output?: number; cache?: { read?: number; write?: number } }
+          cost?: number
+          model?: { id?: string; providerID?: string }
+        }
+        if (m.type !== "assistant" || !m.tokens) continue
+        input += m.tokens.input ?? 0
+        output += m.tokens.output ?? 0
+        read += m.tokens.cache?.read ?? 0
+        write += m.tokens.cache?.write ?? 0
+        cost += m.cost ?? 0
+        // Pricing is resolved per message, so a model swap must invalidate the
+        // totals even when every token/cost counter is unchanged.
+        modelKeys.push(`${m.model?.providerID ?? ""}/${m.model?.id ?? ""}`)
+      }
+    }
+    return `${count}:${input}:${output}:${read}:${write}:${cost}:${modelKeys.join(",")}`
   })
 
-  // Quota refresh on session compaction (root session only) + once per session.
-  let loadedQuotaSessionID: string | null = null
-  let loadedGoQuotaSessionID: string | null = null
+  const [totals, setTotals] = createSignal<SidebarTotals>(EMPTY_SIDEBAR_TOTALS)
+
+  function computeTotalsNow() {
+    const injected = readInjectedTotals(props.familyTotals)
+    if (injected) {
+      setTotals(injected)
+      return
+    }
+    // Reads run outside the reactive effect (timer / leading edge untracked),
+    // so they observe the current store without subscribing the effect to it.
+    const lookup = pricing()
+    const perSession: SidebarTotals[] = []
+    for (const id of familyIDs()) {
+      const messages = props.context.data.session.message.list(id) ?? []
+      perSession.push(computeV2SidebarTotals(messages, lookup))
+    }
+    setTotals(sumSidebarTotals(perSession))
+  }
+
+  let totalsTimer: ReturnType<typeof setTimeout> | undefined
+  let lastTotalsAt = 0
+
+  function scheduleTotals() {
+    const now = Date.now()
+    const elapsed = now - lastTotalsAt
+    if (elapsed >= TOTALS_THROTTLE_MS) {
+      lastTotalsAt = now
+      computeTotalsNow()
+      return
+    }
+    if (totalsTimer !== undefined) return
+    totalsTimer = setTimeout(() => {
+      totalsTimer = undefined
+      lastTotalsAt = Date.now()
+      computeTotalsNow()
+    }, TOTALS_THROTTLE_MS - elapsed)
+  }
+
+  createEffect(() => {
+    // Track the cheap inputs only; the heavy work is scheduled untracked.
+    totalsFingerprint()
+    pricing()
+    familyIDs()
+    props.session_id
+    const injected = props.familyTotals
+    if (typeof injected === "function") injected()
+    untrack(scheduleTotals)
+  })
+
+  onCleanup(() => {
+    if (totalsTimer !== undefined) {
+      clearTimeout(totalsTimer)
+      totalsTimer = undefined
+    }
+  })
+
+  // Reactive quota: a model that resolves after mount (or a mid-session model
+  // switch) immediately points the store at the right quota source. The store
+  // itself enforces TTL/single-flight, so repeated runs are cheap.
+  createEffect(() => {
+    if (isCopilotActive()) setActiveQuotaKind("copilot")
+    else if (isOpenCodeGoActive()) setActiveQuotaKind("go")
+    else setActiveQuotaKind(null)
+  })
 
   onMount(() => {
-    const sessionID = props.session_id
-    if (!sessionID) return
-    const info = activeModelInfo()
-    const model = info?.modelID ?? null
-    const provider = info?.providerID ?? null
-    const isCopilot = isCopilotModel(model ?? "") || isCopilotModel(provider ?? "")
-    const isGo = isOpencodeGoModel(model ?? "") || isOpencodeGoModel(provider ?? "")
-    if (model) {
-      if (isCopilot && loadedQuotaSessionID !== sessionID) {
-        fetchQuota()
-        loadedQuotaSessionID = sessionID
+    const releaseRefresh = retainQuotaRefresh()
+    onCleanup(releaseRefresh)
+
+    // Compaction can move quota usage; refresh on both boundaries when the
+    // event belongs to this session family. The handler reads the *current*
+    // `props.session_id` (not a stale mount-time capture) and the *current*
+    // model memos, so a mid-session switch is respected.
+    const onCompaction = (event: { data: { sessionID: string } }) => {
+      const eventSessionID = event.data?.sessionID
+      if (!eventSessionID) return
+      if (safeRoot(props.context, eventSessionID) !== safeRoot(props.context, props.session_id)) return
+      if (isCopilotActive()) {
+        void refreshCopilotQuota({ minIntervalMs: QUOTA_EVENT_MIN_INTERVAL_MS })
       }
-      if (isGo && loadedGoQuotaSessionID !== sessionID) {
-        loadedGoQuotaSessionID = sessionID
-        fetchGoQuotaGuarded()
+      if (isOpenCodeGoActive()) {
+        void refreshGoQuota({ minIntervalMs: QUOTA_EVENT_MIN_INTERVAL_MS })
       }
     }
 
-    const offCompaction = props.context.data.on("session.compaction.started", (event) => {
-      const evtSID = (event as { data?: { sessionID?: string } }).data?.sessionID
-      if (evtSID !== sessionID) return
-      if (isCopilot && Date.now() - getLastQuotaFetchAt() > QUOTA_EVENT_MIN_INTERVAL_MS) {
-        fetchQuota()
-      }
-    })
-    onCleanup(offCompaction)
+    // v2 emits `started` (pre) and `ended` (post, with final usage). Listening
+    // to both catches a compaction that was already running when the sidebar
+    // mounted; `ended` is the authoritative refresh.
+    const offStarted = props.context.data.on("session.compaction.started", onCompaction)
+    const offEnded = props.context.data.on("session.compaction.ended", onCompaction)
+    onCleanup(offStarted)
+    onCleanup(offEnded)
   })
 
-  const { fg, muted, red, success, warning } = props.host.theme()
+  const { fg, muted, success, warning, red } = props.host.theme()
   const statusColors: UsageStatusColors = { success, warning, red }
 
   const usagePercentage = createMemo(() => {
@@ -265,8 +369,8 @@ function UsageSidebar(props: { context: Plugin.Context; host: WlibHost<SemanticT
   })
 
   const cacheHitRate = createMemo(() => {
-    const cacheRead = totals().cacheRead
-    const nonCached = totals().nonCachedInput
+    const cacheRead = totals().cacheRead ?? 0
+    const nonCached = totals().nonCachedInput ?? 0
     const total = cacheRead + nonCached
     if (total === 0) return null
     return Math.round((cacheRead / total) * 100)
@@ -278,18 +382,36 @@ function UsageSidebar(props: { context: Plugin.Context; host: WlibHost<SemanticT
         <>
           <text fg={fg}><strong>{providerLabel()}</strong></text>
           <text fg={muted}>Cost estimation</text>
-          <text fg={fg}>{("↑ " + totals().peakInputTokens.toLocaleString() + " tokens").padEnd(26) + "$" + totals().inputCost.toFixed(2)}</text>
+          {/*
+            ↑ is billed (non-cached) input. Cache-read tokens are the cached
+            context re-sent on every call, so their family-wide sum is not a
+            measure of how much the user typed; showing it as ↑ inflated the
+            line by orders of magnitude (191M vs ~2M billed). Cache read is
+            reported on its own ◎ line, matching the /usage dialog. The $
+            shard stays input-side (billed + cache pricing); tokens are
+            billed-only.
+          */}
+          <text fg={fg}>{("↑ " + (totals().nonCachedInput ?? 0).toLocaleString() + " tokens").padEnd(26) + "$" + totals().inputCost.toFixed(2)}</text>
           <text fg={fg}>{("↓ " + totals().outputTokens.toLocaleString() + " tokens").padEnd(26) + "$" + totals().outputCost.toFixed(2)}</text>
+          {(totals().reasoningTokens ?? 0) > 0 ? (
+            <text fg={muted}>{"✦ " + (totals().reasoningTokens ?? 0).toLocaleString() + " reasoning"}</text>
+          ) : null}
+          {(totals().cacheRead ?? 0) > 0 ? (
+            <text fg={muted}>{"◎ " + (totals().cacheRead ?? 0).toLocaleString() + " cache read"}</text>
+          ) : null}
+          {(totals().cacheWrite ?? 0) > 0 ? (
+            <text fg={muted}>{"✎ " + (totals().cacheWrite ?? 0).toLocaleString() + " cache write"}</text>
+          ) : null}
           {cacheHitRate() !== null ? (
             <text fg={fg}>{cacheHitRate() + "% cache hit"}</text>
           ) : null}
           <text fg={fg}>
-            {"Total".padEnd(26) + "$" + (totals().inputCost + totals().outputCost).toFixed(2)}
+            {"Total".padEnd(26) + "$" + ((totals().inputCost ?? 0) + (totals().outputCost ?? 0)).toFixed(2)}
           </text>
           {isCopilotActive() ? (
             <>
               <text fg={muted}>Monthly quota</text>
-              {!hasToken ? (
+              {!process.env.GITHUB_TOKEN ? (
                 // Warning state: the v2 palette exposes a semantic warning token.
                 <text fg={warning}>No token provided (set GITHUB_TOKEN)</text>
               ) : quotaInfo()?.unlimited ? (
@@ -303,10 +425,10 @@ function UsageSidebar(props: { context: Plugin.Context; host: WlibHost<SemanticT
                   </text>
                   {renderProjectionLine(usagePercentage(), muted, statusColors)}
                 </box>
-              ) : !quotaInfo() && quotaLoading() ? (
+              ) : quotaLoading() ? (
                 <text fg={muted}>Loading...</text>
               ) : (
-                <text fg={muted}>Unable to fetch quota</text>
+                <text fg={muted}>{quotaError() ?? "Unable to fetch quota"}</text>
               )}
             </>
           ) : isOpenCodeGoActive() ? (
@@ -324,7 +446,7 @@ function UsageSidebar(props: { context: Plugin.Context; host: WlibHost<SemanticT
               ) : (
                 <box flexDirection="column" gap={0}>
                   <text fg={muted}>
-                    {hasGoAuth ? "Unable to fetch Go quota" : "No Go credentials configured"}
+                    {goAuthAvailable() ? (goQuotaError() ?? "Unable to fetch Go quota") : "No Go credentials configured"}
                   </text>
                   <text fg={muted}>Set OPENCODE_GO_API_KEY (or run opencode auth)</text>
                   <text fg={muted}>Legacy: OPENCODE_GO_AUTH_COOKIE + OPENCODE_GO_WORKSPACE_ID</text>

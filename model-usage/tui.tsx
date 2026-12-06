@@ -20,7 +20,7 @@
 
 import { Plugin } from "@opencode/plugin/tui"
 import { createV2Host } from "./wlib/src/host/v2"
-import UsageSidebar from "./v2/sidebar"
+import FamilyUsageSidebar from "./v2/sidebar-data"
 import { registerUsageCommand } from "./v2/usage"
 import { registerAnalyzeCommand } from "./v2/analyze"
 
@@ -31,7 +31,7 @@ export default Plugin.define({
 
     context.ui.slot({
       append: "sidebar.content",
-      render: (props) => <UsageSidebar context={context} host={host} session_id={props.sessionID} />,
+      render: (props) => <FamilyUsageSidebar context={context} host={host} session_id={props.sessionID} />,
     })
 
     registerUsageCommand(context, host)

@@ -24,8 +24,15 @@ export interface ModelUsage {
   providerID: string
   modelID: string
   totalCost: number
+  /** Non-cached (billed) input tokens. */
   totalInput: number
   totalOutput: number
+  /** Cache-read input tokens (cached input). */
+  totalCacheRead: number
+  /** Cache-write input tokens. */
+  totalCacheWrite: number
+  /** Reasoning tokens (a subset of output for most providers). */
+  totalReasoning: number
 }
 
 export interface UsageRow {
@@ -34,12 +41,29 @@ export interface UsageRow {
   total_cost: number | null
   total_input: number | null
   total_output: number | null
+  total_cache_read: number | null
+  total_cache_write: number | null
+  total_reasoning: number | null
 }
 
+/**
+ * Aggregated usage for a window.
+ *
+ * `totalInput` is the non-cached (billed) input count; cache-read/write are
+ * tracked separately because they bill at different rates. The dialog's
+ * primary "Total" is the billed total (`input + output`), matching the
+ * sidebar; the raw cache-inclusive total (`input + output + cacheRead +
+ * cacheWrite`) is kept for token-share denominators and exports.
+ * `totalReasoning` is reported separately (it overlaps output on some
+ * providers), so it is never added to either total.
+ */
 export interface UsageData {
   models: ModelUsage[]
   totalInput: number
   totalOutput: number
+  totalCacheRead: number
+  totalCacheWrite: number
+  totalReasoning: number
   totalCost: number
 }
 

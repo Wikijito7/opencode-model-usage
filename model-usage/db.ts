@@ -1,14 +1,19 @@
 import { Database } from "bun:sqlite"
 import type { ModelUsage, UsageRow, UsageData } from "./types"
 import { log, DEBUG } from "./helpers/debug"
+import { modelTokenTotal } from "./helpers/models"
 
 export interface RawUsageRow {
   time_created: number
   model_id: string | null
   provider_id: string | null
   cost: number
+  /** Non-cached (billed) input tokens. */
   input_tokens: number
   output_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
+  reasoning_tokens: number
 }
 
 export const MAX_MODELS = 10
@@ -24,9 +29,70 @@ export interface TopSession {
   cost: number
   tokensInput: number
   tokensOutput: number
+  tokensCacheRead: number
+  tokensCacheWrite: number
+  tokensReasoning: number
+  /** Raw total: input + output + cache read + cache write. */
   tokens: number
   subagentCount: number
   timeCreated: number
+}
+
+/**
+ * Aggregate usage for a session and every descendant (subagent) in its family.
+ * `tokens` is the raw total: `tokens.input` excludes cache, so cache read/write
+ * are added explicitly.
+ */
+export interface FamilyTotals {
+  sessionID: string
+  /** Number of family sessions that contributed (root + descendants). */
+  sessionCount: number
+  cost: number
+  tokensInput: number
+  tokensOutput: number
+  tokensReasoning: number
+  tokensCacheRead: number
+  tokensCacheWrite: number
+  /** input + output + cache read + cache write. */
+  tokens: number
+}
+
+/** Per provider/model split of usage across a session family's assistant messages. */
+export interface FamilyModelUsage {
+  providerID: string | null
+  modelID: string | null
+  cost: number
+  tokensInput: number
+  tokensOutput: number
+  tokensCacheRead: number
+  tokensCacheWrite: number
+  /** Reasoning tokens (a subset of output for most providers). */
+  tokensReasoning: number
+  /** input + output + cache read + cache write. */
+  tokens: number
+  messages: number
+}
+
+interface FamilyTotalsRow {
+  session_count: number
+  total_cost: number | null
+  total_input: number | null
+  total_output: number | null
+  total_reasoning: number | null
+  total_cache_read: number | null
+  total_cache_write: number | null
+}
+
+interface FamilyModelRow {
+  provider_id: string | null
+  model_id: string | null
+  total_cost: number | null
+  total_input: number | null
+  total_output: number | null
+  total_cache_read: number | null
+  total_cache_write: number | null
+  total_reasoning: number | null
+  messages: number | null
 }
 
 // ─── Schema-aware historical query layer ─────────────────────────────────────
@@ -50,6 +116,53 @@ export interface TopSession {
 // a raw SQLite `no such table` error in the UI. All access stays read-only.
 
 type Source = "v1" | "v2"
+
+interface DbIntrospection {
+  /** Memoised `detectUsageSchema` result for this open handle. */
+  schema: UsageSchemaInfo | null
+  /** Memoised `MAX(time_created)` per table, keyed by table name. */
+  maxTime: Map<string, number | null>
+  /** Memoised `pragma_table_info` column sets per table. */
+  columns: Map<string, Set<string>>
+}
+
+/**
+ * Per-open-handle introspection cache.
+ *
+ * `detectUsageSchema`, `pragma_table_info`, and `MAX(time_created)` are all
+ * read-only but non-trivial to re-run on every query. The plugin (and its
+ * callers) reuse a single read-only `Database` handle for a whole refresh, so
+ * results are memoised against that handle. Keying by the `Database` object
+ * (rather than a path) keeps separate connections independent and lets the GC
+ * reclaim the cache when a handle is closed.
+ */
+const introspectionCache = new WeakMap<Database, DbIntrospection>()
+
+function introspectionFor(db: Database): DbIntrospection {
+  let entry = introspectionCache.get(db)
+  if (!entry) {
+    entry = { schema: null, maxTime: new Map(), columns: new Map() }
+    introspectionCache.set(db, entry)
+  }
+  return entry
+}
+
+/** All column names for `table`, memoised per handle. Empty for a missing table. */
+function tableColumns(db: Database, table: string): Set<string> {
+  const cache = introspectionFor(db).columns
+  const cached = cache.get(table)
+  if (cached) return cached
+
+  let columns = new Set<string>()
+  try {
+    const rows = db.query(`SELECT name FROM pragma_table_info(?)`).all(table) as { name: string }[]
+    columns = new Set((rows ?? []).map((r) => r.name))
+  } catch {
+    // Missing table or unsupported pragma → treat as exposing no columns.
+  }
+  cache.set(table, columns)
+  return columns
+}
 
 /** Which generation(s) of the OpenCode historical schema a database exposes. */
 export type UsageSchemaKind = "v1" | "v2" | "hybrid" | "unsupported"
@@ -82,21 +195,20 @@ const SESSION_COLUMNS = [
  * shape. Never throws.
  */
 function hasColumns(db: Database, table: string, required: readonly string[]): boolean {
-  try {
-    const rows = db.query(`SELECT name FROM pragma_table_info(?)`).all(table) as { name: string }[]
-    if (!rows || rows.length === 0) return false
-    const present = new Set(rows.map((r) => r.name))
-    return required.every((c) => present.has(c))
-  } catch {
-    return false
-  }
+  const present = tableColumns(db, table)
+  if (present.size === 0) return false
+  return required.every((c) => present.has(c))
 }
 
 /**
  * Inspect an open database and classify its historical usage schema. Read-only:
- * only `pragma_table_info` lookups, no DDL.
+ * only `pragma_table_info` lookups, no DDL. The result is memoised per handle
+ * (see `introspectionCache`).
  */
 export function detectUsageSchema(db: Database): UsageSchemaInfo {
+  const cache = introspectionFor(db)
+  if (cache.schema) return cache.schema
+
   const v1Message = hasColumns(db, "message", V1_MESSAGE_COLUMNS)
   const v1Session = hasColumns(db, "session", SESSION_COLUMNS)
   const v2Message = hasColumns(db, "session_message", V2_MESSAGE_COLUMNS)
@@ -104,16 +216,24 @@ export function detectUsageSchema(db: Database): UsageSchemaInfo {
   const anyV1 = v1Message || v1Session
   const anyV2 = v2Message || v2Session
   const kind: UsageSchemaKind = anyV1 && anyV2 ? "hybrid" : anyV2 ? "v2" : anyV1 ? "v1" : "unsupported"
-  return { kind, v1Message, v1Session, v2Message, v2Session }
+  const info: UsageSchemaInfo = { kind, v1Message, v1Session, v2Message, v2Session }
+  cache.schema = info
+  return info
 }
 
 function maxTimeCreated(db: Database, table: string): number | null {
+  const cache = introspectionFor(db).maxTime
+  if (cache.has(table)) return cache.get(table) ?? null
+
+  let value: number | null = null
   try {
     const row = db.query(`SELECT MAX(time_created) AS m FROM ${table}`).get() as { m: number | null } | undefined
-    return row?.m ?? null
+    value = row?.m ?? null
   } catch {
-    return null
+    value = null
   }
+  cache.set(table, value)
+  return value
 }
 
 /**
@@ -187,6 +307,12 @@ function closeDb(db: Database | null, ownConnection: boolean): void {
 
 // ─── SQL builders ────────────────────────────────────────────────────────────
 
+/**
+ * All provider/model aggregates for a window. Deliberately **no LIMIT**: the
+ * totals every model's usage, and the display layer applies `MAX_MODELS` after
+ * summing. Limiting here silently under-counted totals when more than
+ * `MAX_MODELS` models were active.
+ */
 function groupedUsageSql(source: Source): string {
   if (source === "v2") {
     return `SELECT
@@ -194,28 +320,32 @@ function groupedUsageSql(source: Source): string {
        json_extract(data, '$.model.providerID')                    AS provider_id,
        SUM(CAST(json_extract(data, '$.cost') AS REAL))             AS total_cost,
        SUM(CAST(json_extract(data, '$.tokens.input')  AS INTEGER)) AS total_input,
-       SUM(CAST(json_extract(data, '$.tokens.output') AS INTEGER)) AS total_output
+       SUM(CAST(json_extract(data, '$.tokens.output') AS INTEGER)) AS total_output,
+       SUM(CAST(json_extract(data, '$.tokens.cache.read')  AS INTEGER)) AS total_cache_read,
+       SUM(CAST(json_extract(data, '$.tokens.cache.write') AS INTEGER)) AS total_cache_write,
+       SUM(CAST(json_extract(data, '$.tokens.reasoning')   AS INTEGER)) AS total_reasoning
      FROM session_message
      WHERE type = 'assistant'
        AND time_created >= ?
        AND time_created <  ?
      GROUP BY provider_id, model_id
-     ORDER BY (total_input + total_output) DESC
-     LIMIT ${MAX_MODELS}`
+     ORDER BY (total_input + total_output + total_cache_read + total_cache_write) DESC`
   }
   return `SELECT
        json_extract(data, '$.modelID')                            AS model_id,
        json_extract(data, '$.providerID')                         AS provider_id,
        SUM(CAST(json_extract(data, '$.cost') AS REAL))            AS total_cost,
        SUM(CAST(json_extract(data, '$.tokens.input')  AS INTEGER)) AS total_input,
-       SUM(CAST(json_extract(data, '$.tokens.output') AS INTEGER)) AS total_output
+       SUM(CAST(json_extract(data, '$.tokens.output') AS INTEGER)) AS total_output,
+       SUM(CAST(json_extract(data, '$.tokens.cache.read')  AS INTEGER)) AS total_cache_read,
+       SUM(CAST(json_extract(data, '$.tokens.cache.write') AS INTEGER)) AS total_cache_write,
+       SUM(CAST(json_extract(data, '$.tokens.reasoning')   AS INTEGER)) AS total_reasoning
      FROM message
      WHERE json_extract(data, '$.role') = 'assistant'
        AND time_created >= ?
        AND time_created <  ?
      GROUP BY provider_id, model_id
-     ORDER BY (total_input + total_output) DESC
-     LIMIT ${MAX_MODELS}`
+     ORDER BY (total_input + total_output + total_cache_read + total_cache_write) DESC`
 }
 
 function rawRowsSql(source: Source): string {
@@ -226,7 +356,10 @@ function rawRowsSql(source: Source): string {
        json_extract(data, '$.model.providerID')    AS provider_id,
        CAST(json_extract(data, '$.cost') AS REAL)  AS cost,
        CAST(json_extract(data, '$.tokens.input')  AS INTEGER) AS input_tokens,
-       CAST(json_extract(data, '$.tokens.output') AS INTEGER) AS output_tokens
+       CAST(json_extract(data, '$.tokens.output') AS INTEGER) AS output_tokens,
+       CAST(json_extract(data, '$.tokens.cache.read')  AS INTEGER) AS cache_read_tokens,
+       CAST(json_extract(data, '$.tokens.cache.write') AS INTEGER) AS cache_write_tokens,
+       CAST(json_extract(data, '$.tokens.reasoning')   AS INTEGER) AS reasoning_tokens
      FROM session_message
      WHERE type = 'assistant'
        AND time_created >= ?
@@ -239,7 +372,10 @@ function rawRowsSql(source: Source): string {
        json_extract(data, '$.providerID')          AS provider_id,
        CAST(json_extract(data, '$.cost') AS REAL)  AS cost,
        CAST(json_extract(data, '$.tokens.input')  AS INTEGER) AS input_tokens,
-       CAST(json_extract(data, '$.tokens.output') AS INTEGER) AS output_tokens
+       CAST(json_extract(data, '$.tokens.output') AS INTEGER) AS output_tokens,
+       CAST(json_extract(data, '$.tokens.cache.read')  AS INTEGER) AS cache_read_tokens,
+       CAST(json_extract(data, '$.tokens.cache.write') AS INTEGER) AS cache_write_tokens,
+       CAST(json_extract(data, '$.tokens.reasoning')   AS INTEGER) AS reasoning_tokens
      FROM message
      WHERE json_extract(data, '$.role') = 'assistant'
        AND time_created >= ?
@@ -253,6 +389,9 @@ function dailyTotalsSql(source: Source): string {
        (time_created / 86400000) * 86400000 AS day_start,
        SUM(CAST(json_extract(data,'$.tokens.input')  AS INTEGER)) AS input_tokens,
        SUM(CAST(json_extract(data,'$.tokens.output') AS INTEGER)) AS output_tokens,
+       SUM(CAST(json_extract(data,'$.tokens.cache.read')  AS INTEGER)) AS cache_read_tokens,
+       SUM(CAST(json_extract(data,'$.tokens.cache.write') AS INTEGER)) AS cache_write_tokens,
+       SUM(CAST(json_extract(data,'$.tokens.reasoning')   AS INTEGER)) AS reasoning_tokens,
        SUM(CAST(json_extract(data,'$.cost') AS REAL)) AS cost
      FROM session_message
      WHERE type = 'assistant'
@@ -264,6 +403,9 @@ function dailyTotalsSql(source: Source): string {
        (time_created / 86400000) * 86400000 AS day_start,
        SUM(CAST(json_extract(data,'$.tokens.input')  AS INTEGER)) AS input_tokens,
        SUM(CAST(json_extract(data,'$.tokens.output') AS INTEGER)) AS output_tokens,
+       SUM(CAST(json_extract(data,'$.tokens.cache.read')  AS INTEGER)) AS cache_read_tokens,
+       SUM(CAST(json_extract(data,'$.tokens.cache.write') AS INTEGER)) AS cache_write_tokens,
+       SUM(CAST(json_extract(data,'$.tokens.reasoning')   AS INTEGER)) AS reasoning_tokens,
        SUM(CAST(json_extract(data,'$.cost') AS REAL)) AS cost
      FROM message
      WHERE json_extract(data,'$.role') = 'assistant'
@@ -279,18 +421,57 @@ function earliestUsageSql(source: Source): string {
   return `SELECT MIN(time_created) AS earliest FROM message WHERE json_extract(data, '$.role') = 'assistant'`
 }
 
-function topSessionsSql(source: Source, orderBy: string): string {
+/**
+ * Top root sessions, aggregating cost/tokens over each root's whole family.
+ *
+ * `fam` is a recursive CTE that expands every root (`parent_id IS NULL`) into
+ * its transitive descendants; `family` then sums cost and token columns per
+ * root, so subagent usage is attributed to the root instead of being dropped.
+ * The leaderboard still contains roots only, filtered by their own
+ * `time_created` in the caller's window, with `subagentCount` keeping its prior
+ * meaning (direct children).
+ */
+function topSessionsSql(db: Database, source: Source, orderBy: string): string {
   const table = source === "v2" ? "session_v2" : "session"
-  return `SELECT
+  const columns = tableColumns(db, table)
+  const reasoning = columns.has("tokens_reasoning") ? "s.tokens_reasoning" : "0"
+  const cacheRead = columns.has("tokens_cache_read") ? "s.tokens_cache_read" : "0"
+  const cacheWrite = columns.has("tokens_cache_write") ? "s.tokens_cache_write" : "0"
+  return `WITH RECURSIVE fam(root_id, id) AS (
+       SELECT s.id, s.id FROM ${table} s WHERE s.parent_id IS NULL
+       UNION ALL
+       SELECT fam.root_id, c.id
+       FROM ${table} c
+       JOIN fam ON c.parent_id = fam.id
+     ),
+     family AS (
+       SELECT
+         fam.root_id,
+         SUM(s.cost)          AS cost,
+         SUM(s.tokens_input)  AS tokens_input,
+         SUM(s.tokens_output) AS tokens_output,
+         SUM(${cacheRead})    AS tokens_cache_read,
+         SUM(${cacheWrite})   AS tokens_cache_write,
+         SUM(${reasoning})    AS tokens_reasoning
+       FROM fam
+       JOIN ${table} s ON s.id = fam.id
+       GROUP BY fam.root_id
+     )
+     SELECT
        s.id,
        s.title,
-       s.cost,
-       s.tokens_input  AS tokensInput,
-       s.tokens_output AS tokensOutput,
-       (s.tokens_input + s.tokens_output) AS tokens,
+       family.cost AS cost,
+       family.tokens_input  AS tokensInput,
+       family.tokens_output AS tokensOutput,
+       family.tokens_cache_read  AS tokensCacheRead,
+       family.tokens_cache_write AS tokensCacheWrite,
+       family.tokens_reasoning   AS tokensReasoning,
+       (family.tokens_input + family.tokens_output
+         + family.tokens_cache_read + family.tokens_cache_write) AS tokens,
        (SELECT COUNT(*) FROM ${table} c WHERE c.parent_id = s.id) AS subagentCount,
        s.time_created AS timeCreated
      FROM ${table} s
+     JOIN family ON family.root_id = s.id
      WHERE s.parent_id IS NULL
        AND s.time_created >= ?
        AND s.time_created < ?
@@ -307,10 +488,12 @@ function rootSessionTimestampsSql(source: Source): string {
  * Returns the top root sessions within the half-open range `[startMs, endMs)`,
  * ordered by either total cost or total tokens and limited to 10.
  *
- * Each row is a root session (`parent_id IS NULL`) with its subagent count
- * computed via a correlated subquery over its children. The session table is
- * schema-aware: v1 `session` or v2 `session_v2` (see the schema notes above);
- * a database with neither returns an empty leaderboard rather than an error.
+ * Each row is a root session (`parent_id IS NULL`) whose cost/token totals are
+ * summed across its whole family (root + transitive subagents) via a recursive
+ * CTE, with its subagent count computed via a correlated subquery over its
+ * direct children. The session table is schema-aware: v1 `session` or v2
+ * `session_v2` (see the schema notes above); a database with neither returns an
+ * empty leaderboard rather than an error.
  *
  * @param dbOrPath - an already-open Database instance, or a filesystem path to
  *   open a read-only connection (closed automatically on exit).
@@ -334,12 +517,14 @@ export function queryTopSessions(
     db = conn.db
     ownConnection = conn.ownConnection
 
-    const orderBy = sort === "cost" ? "s.cost" : "(s.tokens_input + s.tokens_output)"
+    const orderBy = sort === "cost"
+      ? "family.cost"
+      : "(family.tokens_input + family.tokens_output + family.tokens_cache_read + family.tokens_cache_write)"
     const schema = detectUsageSchema(db)
     const rows = firstNonEmpty<TopSession>(
       db,
       sessionSources(db, schema),
-      (source) => topSessionsSql(source, orderBy),
+      (source) => topSessionsSql(db, source, orderBy),
       [startMs, endMs],
     )
 
@@ -349,12 +534,263 @@ export function queryTopSessions(
       cost: r.cost ?? 0,
       tokensInput: r.tokensInput ?? 0,
       tokensOutput: r.tokensOutput ?? 0,
+      tokensCacheRead: r.tokensCacheRead ?? 0,
+      tokensCacheWrite: r.tokensCacheWrite ?? 0,
+      tokensReasoning: r.tokensReasoning ?? 0,
       tokens: r.tokens ?? 0,
       subagentCount: r.subagentCount ?? 0,
       timeCreated: r.timeCreated,
     }))
 
     return { sessions }
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) }
+  } finally {
+    closeDb(db, ownConnection)
+  }
+}
+
+// ─── Session family (root + descendants) ─────────────────────────────────────
+//
+// A session family is one root session plus every transitive subagent session
+// beneath it. Both the session tables and the message tables expose `parent_id`
+// / `session_id`, so a `WITH RECURSIVE fam(id)` CTE walks the family once and
+// every aggregate below reads only that family. As elsewhere, only one schema
+// generation is read per query: the primary source is tried first and the other
+// is used only when the primary has no matching rows (never UNIONed).
+
+interface TimeFilter {
+  sql: string
+  params: number[]
+}
+
+/** Optional half-open `[startMs, endMs)` predicate on `${alias}.time_created`. */
+function timeFilter(alias: string, startMs?: number, endMs?: number): TimeFilter {
+  const clauses: string[] = []
+  const params: number[] = []
+  if (startMs !== undefined) {
+    clauses.push(`${alias}.time_created >= ?`)
+    params.push(startMs)
+  }
+  if (endMs !== undefined) {
+    clauses.push(`${alias}.time_created < ?`)
+    params.push(endMs)
+  }
+  return { sql: clauses.length > 0 ? `AND ${clauses.join(" AND ")}` : "", params }
+}
+
+/**
+ * Family-wide session aggregate. Cache columns are optional for older builds,
+ * so they are only referenced when present (they are part of neither schema
+ * detection requirement list).
+ */
+function familyTotalsSql(db: Database, source: Source, filter: TimeFilter): string {
+  const table = source === "v2" ? "session_v2" : "session"
+  const columns = tableColumns(db, table)
+  const reasoning = columns.has("tokens_reasoning") ? "s.tokens_reasoning" : "0"
+  const cacheRead = columns.has("tokens_cache_read") ? "s.tokens_cache_read" : "0"
+  const cacheWrite = columns.has("tokens_cache_write") ? "s.tokens_cache_write" : "0"
+  return `WITH RECURSIVE fam(id) AS (
+       SELECT ?
+       UNION ALL
+       SELECT c.id FROM ${table} c JOIN fam ON c.parent_id = fam.id
+     )
+     SELECT
+       COUNT(*)                                          AS session_count,
+       COALESCE(SUM(s.cost), 0)                          AS total_cost,
+       COALESCE(SUM(s.tokens_input), 0)                  AS total_input,
+       COALESCE(SUM(s.tokens_output), 0)                 AS total_output,
+       COALESCE(SUM(${reasoning}), 0)                    AS total_reasoning,
+       COALESCE(SUM(${cacheRead}), 0)                    AS total_cache_read,
+       COALESCE(SUM(${cacheWrite}), 0)                   AS total_cache_write
+     FROM fam
+     JOIN ${table} s ON s.id = fam.id
+     WHERE 1 = 1 ${filter.sql}`
+}
+
+/**
+ * Per provider/model breakdown of assistant-message usage across a family.
+ * Usage lives in the message family (`session_message` for v2, `message` for
+ * v1); the recursive CTE must therefore walk the matching session table.
+ */
+function familyModelBreakdownSql(source: Source, filter: TimeFilter): string {
+  if (source === "v2") {
+    return `WITH RECURSIVE fam(id) AS (
+         SELECT ?
+         UNION ALL
+         SELECT s.id FROM session_v2 s JOIN fam ON s.parent_id = fam.id
+       )
+       SELECT
+         json_extract(m.data, '$.model.providerID')                       AS provider_id,
+         json_extract(m.data, '$.model.id')                               AS model_id,
+         SUM(CAST(json_extract(m.data, '$.cost') AS REAL))                AS total_cost,
+         SUM(CAST(json_extract(m.data, '$.tokens.input') AS INTEGER))     AS total_input,
+         SUM(CAST(json_extract(m.data, '$.tokens.output') AS INTEGER))    AS total_output,
+         SUM(CAST(json_extract(m.data, '$.tokens.cache.read') AS INTEGER))  AS total_cache_read,
+         SUM(CAST(json_extract(m.data, '$.tokens.cache.write') AS INTEGER)) AS total_cache_write,
+         SUM(CAST(json_extract(m.data, '$.tokens.reasoning') AS INTEGER))   AS total_reasoning,
+         COUNT(*)                                                         AS messages
+       FROM session_message m
+       WHERE m.type = 'assistant'
+         AND m.session_id IN (SELECT id FROM fam)
+         ${filter.sql}
+       GROUP BY provider_id, model_id
+       ORDER BY (total_input + total_output + total_cache_read + total_cache_write) DESC`
+  }
+  return `WITH RECURSIVE fam(id) AS (
+       SELECT ?
+       UNION ALL
+       SELECT s.id FROM session s JOIN fam ON s.parent_id = fam.id
+     )
+     SELECT
+       json_extract(m.data, '$.providerID')                             AS provider_id,
+       json_extract(m.data, '$.modelID')                                AS model_id,
+       SUM(CAST(json_extract(m.data, '$.cost') AS REAL))                AS total_cost,
+       SUM(CAST(json_extract(m.data, '$.tokens.input') AS INTEGER))     AS total_input,
+       SUM(CAST(json_extract(m.data, '$.tokens.output') AS INTEGER))    AS total_output,
+       SUM(CAST(json_extract(m.data, '$.tokens.cache.read') AS INTEGER))  AS total_cache_read,
+       SUM(CAST(json_extract(m.data, '$.tokens.cache.write') AS INTEGER)) AS total_cache_write,
+       SUM(CAST(json_extract(m.data, '$.tokens.reasoning') AS INTEGER))   AS total_reasoning,
+       COUNT(*)                                                         AS messages
+     FROM message m
+     WHERE json_extract(m.data, '$.role') = 'assistant'
+       AND m.session_id IN (SELECT id FROM fam)
+       ${filter.sql}
+     GROUP BY provider_id, model_id
+     ORDER BY (total_input + total_output + total_cache_read + total_cache_write) DESC`
+}
+
+/**
+ * Aggregate cost and token usage for `sessionID` and every descendant session
+ * in its family.
+ *
+ * Uses a recursive CTE so nested subagents are included. `tokens.input`
+ * excludes cache, so `tokens` is reported as the raw total:
+ * `input + output + cache read + cache write`. `tokensReasoning` is exposed
+ * separately (it overlaps `tokensOutput` in some providers).
+ *
+ * Schema-aware across v1 `session` and v2 `session_v2`; on a hybrid DB the
+ * primary generation is read first, falling back to the other only when the
+ * session is absent there. The two generations are never summed.
+ *
+ * @param dbOrPath - an already-open Database instance, or a filesystem path to
+ *   open a read-only connection (closed automatically on exit).
+ * @param sessionID - the session at the top of the subtree to aggregate
+ *   (normally the root; a subagent aggregates itself plus its descendants).
+ * @param startMs - optional inclusive start of the range applied to each family
+ *   session's `time_created`.
+ * @param endMs - optional exclusive end of the range applied to each family
+ *   session's `time_created`.
+ * @returns the aggregate, `null` when the session is not present in any
+ *   supported schema, or `{ error: string }` if the query fails.
+ */
+export function queryFamilyTotals(
+  dbOrPath: Database | string,
+  sessionID: string,
+  startMs?: number,
+  endMs?: number,
+): FamilyTotals | null | { error: string } {
+  let db: Database | null = null
+  let ownConnection = false
+  try {
+    const conn = openDb(dbOrPath)
+    db = conn.db
+    ownConnection = conn.ownConnection
+
+    const schema = detectUsageSchema(db)
+    const filter = timeFilter("s", startMs, endMs)
+    for (const source of sessionSources(db, schema)) {
+      try {
+        const row = db
+          .query(familyTotalsSql(db, source, filter))
+          .get(sessionID, ...filter.params) as FamilyTotalsRow | undefined
+        if (!row || (row.session_count ?? 0) === 0) continue
+
+        const tokensInput = row.total_input ?? 0
+        const tokensOutput = row.total_output ?? 0
+        const tokensCacheRead = row.total_cache_read ?? 0
+        const tokensCacheWrite = row.total_cache_write ?? 0
+        return {
+          sessionID,
+          sessionCount: row.session_count ?? 0,
+          cost: row.total_cost ?? 0,
+          tokensInput,
+          tokensOutput,
+          tokensReasoning: row.total_reasoning ?? 0,
+          tokensCacheRead,
+          tokensCacheWrite,
+          tokens: tokensInput + tokensOutput + tokensCacheRead + tokensCacheWrite,
+        }
+      } catch {
+        // Unsupported/missing table for this source → try the next candidate.
+      }
+    }
+    return null
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) }
+  } finally {
+    closeDb(db, ownConnection)
+  }
+}
+
+/**
+ * Per provider/model usage split for `sessionID` and all of its descendants.
+ *
+ * Reads assistant messages only (`type = 'assistant'` for v2; JSON
+ * `$.role = 'assistant'` for v1) and groups by model, summing cost plus
+ * input/output/cache tokens. Schema-aware across `session_message`/`session_v2`
+ * and `message`/`session`; on a hybrid DB the newer message dataset is tried
+ * first and the other is only a fallback (never summed).
+ *
+ * @param dbOrPath - an already-open Database instance, or a filesystem path to
+ *   open a read-only connection (closed automatically on exit).
+ * @param sessionID - the session at the top of the subtree to aggregate
+ *   (normally the root; a subagent aggregates itself plus its descendants).
+ * @param startMs - optional inclusive start of the message time range.
+ * @param endMs - optional exclusive end of the message time range.
+ * @returns one row per provider/model pair (largest raw token total first), or
+ *   `{ error: string }` if the query fails.
+ */
+export function queryFamilyModelBreakdown(
+  dbOrPath: Database | string,
+  sessionID: string,
+  startMs?: number,
+  endMs?: number,
+): FamilyModelUsage[] | { error: string } {
+  let db: Database | null = null
+  let ownConnection = false
+  try {
+    const conn = openDb(dbOrPath)
+    db = conn.db
+    ownConnection = conn.ownConnection
+
+    const schema = detectUsageSchema(db)
+    const filter = timeFilter("m", startMs, endMs)
+    const rows = firstNonEmpty<FamilyModelRow>(
+      db,
+      messageSources(db, schema),
+      (source) => familyModelBreakdownSql(source, filter),
+      [sessionID, ...filter.params],
+    )
+
+    return (rows ?? []).map((row: FamilyModelRow) => {
+      const tokensInput = row.total_input ?? 0
+      const tokensOutput = row.total_output ?? 0
+      const tokensCacheRead = row.total_cache_read ?? 0
+      const tokensCacheWrite = row.total_cache_write ?? 0
+      return {
+        providerID: row.provider_id ?? null,
+        modelID: row.model_id ?? null,
+        cost: row.total_cost ?? 0,
+        tokensInput,
+        tokensOutput,
+        tokensCacheRead,
+        tokensCacheWrite,
+        tokensReasoning: row.total_reasoning ?? 0,
+        tokens: tokensInput + tokensOutput + tokensCacheRead + tokensCacheWrite,
+        messages: row.messages ?? 0,
+      }
+    })
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) }
   } finally {
@@ -404,27 +840,55 @@ export function queryUsage(dbOrPath: Database | string, startMs: number, endMs: 
 
     let totalInput = 0
     let totalOutput = 0
+    let totalCacheRead = 0
+    let totalCacheWrite = 0
+    let totalReasoning = 0
     let totalCost = 0
 
-    const models: ModelUsage[] = (rows ?? [])
-      .filter((r: UsageRow) => r.provider_id && r.model_id)
-      .map((r: UsageRow) => {
-        const inp = Math.max(0, r.total_input ?? 0)
-        const out = Math.max(0, r.total_output ?? 0)
-        const cost = Math.max(0, r.total_cost ?? 0)
-        totalInput += inp
-        totalOutput += out
-        totalCost += cost
-        return {
-          providerID: r.provider_id,
-          modelID: r.model_id,
-          totalCost: cost,
-          totalInput: inp,
-          totalOutput: out,
-        }
-      })
+    // Totals are summed over EVERY row, including rows whose provider/model is
+    // missing. The LIMIT belongs to the display list, never to the totals.
+    const allModels: ModelUsage[] = []
+    for (const r of rows ?? []) {
+      const inp = Math.max(0, r.total_input ?? 0)
+      const out = Math.max(0, r.total_output ?? 0)
+      const cacheRead = Math.max(0, r.total_cache_read ?? 0)
+      const cacheWrite = Math.max(0, r.total_cache_write ?? 0)
+      const reasoning = Math.max(0, r.total_reasoning ?? 0)
+      const cost = Math.max(0, r.total_cost ?? 0)
 
-    return { models, totalInput, totalOutput, totalCost }
+      totalInput += inp
+      totalOutput += out
+      totalCacheRead += cacheRead
+      totalCacheWrite += cacheWrite
+      totalReasoning += reasoning
+      totalCost += cost
+
+      if (!r.provider_id || !r.model_id) continue
+      allModels.push({
+        providerID: r.provider_id,
+        modelID: r.model_id,
+        totalCost: cost,
+        totalInput: inp,
+        totalOutput: out,
+        totalCacheRead: cacheRead,
+        totalCacheWrite: cacheWrite,
+        totalReasoning: reasoning,
+      })
+    }
+
+    const models = allModels
+      .sort((a, b) => modelTokenTotal(b) - modelTokenTotal(a))
+      .slice(0, MAX_MODELS)
+
+    return {
+      models,
+      totalInput,
+      totalOutput,
+      totalCacheRead,
+      totalCacheWrite,
+      totalReasoning,
+      totalCost,
+    }
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) }
   } finally {
@@ -455,6 +919,9 @@ export function fetchRawRows(dbOrPath: Database | string, startMs: number, endMs
       cost: r.cost ?? 0,
       input_tokens: r.input_tokens ?? 0,
       output_tokens: r.output_tokens ?? 0,
+      cache_read_tokens: r.cache_read_tokens ?? 0,
+      cache_write_tokens: r.cache_write_tokens ?? 0,
+      reasoning_tokens: r.reasoning_tokens ?? 0,
     }))
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) }
@@ -467,6 +934,9 @@ export interface DailyTotal {
   day_start: number
   input_tokens: number
   output_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
+  reasoning_tokens: number
   cost: number
 }
 
@@ -511,6 +981,9 @@ export function queryDailyTotals(
       day_start: r.day_start,
       input_tokens: r.input_tokens ?? 0,
       output_tokens: r.output_tokens ?? 0,
+      cache_read_tokens: r.cache_read_tokens ?? 0,
+      cache_write_tokens: r.cache_write_tokens ?? 0,
+      reasoning_tokens: r.reasoning_tokens ?? 0,
       cost: r.cost ?? 0,
     }))
   } catch (err) {

@@ -86,11 +86,42 @@ export interface V2PromptFileAttachment {
   readonly mention?: V2PromptMention
 }
 
+/**
+ * OpenCode 2.0.27 `PromptAgentAttachment` (a member of `SessionMessageUser.agents`).
+ * Carries only the agent name plus its `@agent` mention; the resolved agent
+ * prompt is not part of this shape.
+ */
+export interface V2PromptAgentAttachment {
+  readonly name?: string
+  readonly mention?: V2PromptMention
+}
+
+/**
+ * OpenCode 2.0.27 `PromptSkillAttachment` (a member of `SessionMessageUser.skills`).
+ * The composer attaches the id/name/mention only; the skill's content arrives
+ * separately as a standalone `skill` message.
+ */
+export interface V2PromptSkillAttachment {
+  readonly id?: string
+  readonly name?: string
+  /** Optional resolved content some writers may attach. */
+  readonly text?: string
+  readonly mention?: V2PromptMention
+}
+
 export interface V2Message {
   readonly id?: string
   readonly type?: string
   readonly text?: string
+  /** Display/description text on synthetic and system notices. */
+  readonly description?: string
+  /** Compaction lifecycle; only `"completed"` represents a real compaction. */
+  readonly status?: string
   readonly files?: readonly V2PromptFileAttachment[]
+  readonly agents?: readonly V2PromptAgentAttachment[]
+  readonly skills?: readonly V2PromptSkillAttachment[]
+  readonly skill?: string
+  readonly name?: string
   readonly model?: V2ModelRef
   readonly tokens?: V2Tokens
   readonly cost?: number
@@ -278,18 +309,84 @@ function mapUser(m: V2Message): LegacyMessage {
     const part = mapFileAttachment(raw)
     if (part) parts.push(part)
   }
+  // Agents/skills attached to the prompt are injected content, not typed user
+  // text. Emit them as synthetic text parts so they are accounted for in the
+  // SYNTHETICS bucket without inflating USER.
+  for (const agent of m.agents ?? []) {
+    const part = syntheticTextPart(agent?.mention?.text, agent?.name)
+    if (part) parts.push(part)
+  }
+  for (const skill of m.skills ?? []) {
+    // The skill's content arrives as a standalone `skill` message; the user
+    // attachment is the mention/label only (the app composer never populates
+    // `text`). Prefer the mention text, then the name/id.
+    const part = syntheticTextPart(skill?.mention?.text, skill?.name ?? skill?.id)
+    if (part) parts.push(part)
+  }
+  // A message whose only text is injected (e.g. a bare `/skill` invocation with
+  // no typed body) would be skipped wholesale by analyze-domain's all-synthetic
+  // guard. Pair it with an empty non-synthetic text part so the synthetic
+  // tokens are still counted; the joined user text remains empty, so no USER
+  // entry is created.
+  const hasSyntheticText = parts.some((p) => p.type === "text" && p.synthetic === true)
+  const hasNonSyntheticText = parts.some((p) => p.type === "text" && !p.synthetic)
+  if (hasSyntheticText && !hasNonSyntheticText) {
+    parts.push({ type: "text", text: "" })
+  }
   return { ...(m.id ? { id: m.id } : {}), info: { role: "user" }, parts }
+}
+
+/**
+ * Build a synthetic text part for host-injected prompt content (synthetic /
+ * system notices, skill content, agent/skill attachments).
+ *
+ * `analyze-domain` counts `synthetic: true` text parts in the SYNTHETICS
+ * category and excludes them from USER. Returns null for empty content.
+ */
+function syntheticTextPart(text: string | undefined, fallback?: string): LegacyPart | null {
+  const body = typeof text === "string" && text.trim().length > 0 ? text : fallback
+  if (typeof body !== "string" || body.trim().length === 0) return null
+  return { type: "text", text: body, synthetic: true }
+}
+
+/**
+ * Map a standalone `synthetic` / `system` / `skill` message onto the legacy
+ * user shape.
+ *
+ * These messages carry prompt content the host injected (subagent/shell/codemode
+ * completion notices, mid-session instruction updates, activated skill text).
+ * They are not typed user turns, so their text becomes a synthetic part.
+ *
+ * `analyze-domain` skips a user message entirely when *every* text part is
+ * synthetic — a v1 guard so scaffolding was never counted as USER text. That
+ * guard also skips the synthetic counting loop, so a standalone notice would
+ * lose its tokens. Pairing the synthetic content with one empty non-synthetic
+ * text part keeps the message countable: the joined user text stays empty (no
+ * USER entry, the message is skipped after the synthetic loop), while the
+ * synthetic loop still records the tokens.
+ */
+function mapSyntheticLike(m: V2Message): LegacyMessage | null {
+  const part = syntheticTextPart(m.text, m.description)
+  if (!part) return null
+  return {
+    ...(m.id ? { id: m.id } : {}),
+    info: { role: "user" },
+    parts: [part, { type: "text", text: "" }],
+  }
 }
 
 /**
  * Convert a v2 session-message list into the legacy `{ info, parts }` shape.
  *
  * - assistant → role "assistant" with token/cost telemetry and mapped parts
- * - user → role "user" with text/file parts
- * - compaction → a synthetic user message carrying a `compaction` part, which
- *   `resolveCompactionEvents` counts and the analyze loop skips (mirrors v1,
- *   where compaction arrived as a part on a message)
- * - all other message kinds (model-selected, idle, …) are ignored
+ * - user → role "user" with text/file/agent/skill parts
+ * - synthetic / system / skill → a user-shaped message carrying synthetic text,
+ *   so host-injected content lands in the SYNTHETICS bucket
+ * - completed compaction → a user message carrying a `compaction` part, which
+ *   `resolveCompactionEvents` counts and the analyze loop skips (mirrors v1).
+ *   `running`/`failed` compactions are lifecycle noise and are ignored so they
+ *   cannot inflate the compaction count.
+ * - all other message kinds (model-selected, idle, shell, …) are ignored
  */
 export function toLegacyMessages(messages: readonly unknown[]): LegacyMessage[] {
   const out: LegacyMessage[] = []
@@ -303,7 +400,17 @@ export function toLegacyMessages(messages: readonly unknown[]): LegacyMessage[] 
       case "user":
         out.push(mapUser(m))
         break
+      case "synthetic":
+      case "system":
+      case "skill": {
+        const mapped = mapSyntheticLike(m)
+        if (mapped) out.push(mapped)
+        break
+      }
       case "compaction":
+        // Only a completed compaction is a real event. Legacy shapes without a
+        // status remain accepted.
+        if (m.status !== undefined && m.status !== "completed") break
         out.push({ ...(m.id ? { id: m.id } : {}), info: { role: "user" }, parts: [{ type: "compaction" }] })
         break
       default:
