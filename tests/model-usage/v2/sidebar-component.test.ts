@@ -120,13 +120,14 @@ function makeHarness(opts: HarnessOptions = {}) {
 
 type Harness = ReturnType<typeof makeHarness>
 
-function render(harness: Harness, familyTotals?: unknown) {
+function render(harness: Harness, familyTotals?: unknown, pricingLookup?: unknown) {
   const props: Record<string, unknown> = {
     context: harness.context,
     host: harness.host,
     session_id: harness.sessionID,
   }
   if (familyTotals !== undefined) props.familyTotals = familyTotals
+  if (pricingLookup !== undefined) props.pricingLookup = pricingLookup
   return (UsageSidebar as (p: unknown) => unknown)(props)
 }
 
@@ -433,6 +434,36 @@ describe("familyTotals prop", () => {
     render(harness, () => null)
 
     expect(getComputeCalls()).toBe(1)
+  })
+
+  it("reuses a provided pricing index instead of rebuilding it from the catalog", () => {
+    // The catalog is empty, so a rebuilt index would report $0. The provided
+    // index (built once by the DB wrapper) must be the one the aggregation
+    // resolves per message.
+    const harness = makeHarness({
+      config: "p/m",
+      messages: [
+        {
+          type: "assistant",
+          model: { id: "m", providerID: "p" },
+          tokens: { input: 1_000_000, output: 1_000_000, cache: { read: 0, write: 0 } },
+          cost: 3,
+        },
+      ],
+    })
+    // Input 1× / output 2× per token, so the provider-reported $3 splits 1/2.
+    const entry = { providerID: "p", modelID: "m", input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }
+    const provided = {
+      exact: new Map([[`p\u0000m`, entry]]),
+      byModel: new Map([["m", entry]]),
+    }
+
+    const text = collectText(render(harness, undefined, provided))
+
+    expect(text.some((line) => line.includes("↑ 1,000,000 tokens"))).toBe(true)
+    expect(text.some((line) => line.includes("$1.00"))).toBe(true)
+    expect(text.some((line) => line.includes("$2.00"))).toBe(true)
+    expect(text.some((line) => line.includes("$3.00"))).toBe(true)
   })
 })
 

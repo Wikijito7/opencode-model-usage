@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeAll, beforeEach, afterEach, spyOn } from "bun:test"
+import { describe, expect, it, beforeAll, beforeEach, afterEach, spyOn, mock } from "bun:test"
 import type { Database } from "bun:sqlite"
 import * as backendModule from "@model-usage/v2/backend"
 import * as dbModule from "@model-usage/db"
@@ -7,10 +7,64 @@ import { join } from "node:path"
 
 const root = join(import.meta.dir, "..", "..", "..", "model-usage")
 
+// ─── Fake worker_threads ────────────────────────────────────────────────────
+//
+// The transport is a pure message boundary: the worker module itself only maps
+// requests to `loadFamilyUsageShared`. Virtualize `node:worker_threads` so the
+// main-thread protocol (spawn once, id-tagged replies, fallback on failure) can
+// be exercised without a real thread or a real database on the other side.
+// Replies are manual so concurrency ordering is deterministic.
+type Listener = (...args: any[]) => void
+
+class FakeWorker {
+  readonly listeners = new Map<string, Listener[]>()
+  unrefCalls = 0
+  terminated = false
+  constructor(readonly url: URL) {
+    if (workerState.throwOnConstruct) throw new Error("worker unavailable")
+    workerState.instances.push(this)
+  }
+  on(event: string, cb: Listener) {
+    const list = this.listeners.get(event) ?? []
+    list.push(cb)
+    this.listeners.set(event, list)
+    return this
+  }
+  postMessage(message: any) {
+    if (workerState.throwOnPost) throw new Error("post failed")
+    workerState.posts.push(message)
+  }
+  unref() {
+    this.unrefCalls++
+  }
+  terminate() {
+    this.terminated = true
+    return Promise.resolve(0)
+  }
+  emit(event: string, arg?: unknown) {
+    for (const cb of this.listeners.get(event) ?? []) cb(arg)
+  }
+}
+
+const workerState = {
+  instances: [] as FakeWorker[],
+  posts: [] as any[],
+  throwOnConstruct: false,
+  throwOnPost: false,
+}
+
+mock.module("node:worker_threads", () => ({ Worker: FakeWorker, parentPort: null }))
+
 let loadFamilyUsage: typeof import("@model-usage/v2/family-data").loadFamilyUsage
 let loadFamilyUsageShared: typeof import("@model-usage/v2/family-data").loadFamilyUsageShared
 let closeSharedFamilyDatabases: typeof import("@model-usage/v2/family-data").closeSharedFamilyDatabases
 let modelStatsFromBreakdown: typeof import("@model-usage/v2/family-data").modelStatsFromBreakdown
+let requestFamilyUsage: typeof import("@model-usage/v2/family-data").requestFamilyUsage
+let enableFamilyUsageWorker: typeof import("@model-usage/v2/family-data").enableFamilyUsageWorker
+let warmFamilyUsageWorker: typeof import("@model-usage/v2/family-data").warmFamilyUsageWorker
+let requestSidebarAggregatesSeed: typeof import("@model-usage/v2/family-data").requestSidebarAggregatesSeed
+let disposeFamilyUsageWorker: typeof import("@model-usage/v2/family-data").disposeFamilyUsageWorker
+let warmSharedFamilyDatabase: typeof import("@model-usage/v2/family-data").warmSharedFamilyDatabase
 
 beforeAll(() => {
   // Load the real module through a cache-busting specifier so another test
@@ -21,6 +75,12 @@ beforeAll(() => {
   loadFamilyUsageShared = real.loadFamilyUsageShared
   closeSharedFamilyDatabases = real.closeSharedFamilyDatabases
   modelStatsFromBreakdown = real.modelStatsFromBreakdown
+  requestFamilyUsage = real.requestFamilyUsage
+  enableFamilyUsageWorker = real.enableFamilyUsageWorker
+  warmFamilyUsageWorker = real.warmFamilyUsageWorker
+  requestSidebarAggregatesSeed = real.requestSidebarAggregatesSeed
+  disposeFamilyUsageWorker = real.disposeFamilyUsageWorker
+  warmSharedFamilyDatabase = real.warmSharedFamilyDatabase
 })
 
 /**
@@ -50,6 +110,11 @@ const state = {
 let spies: Array<{ mockRestore: () => void }> = []
 
 beforeEach(() => {
+  disposeFamilyUsageWorker()
+  workerState.instances = []
+  workerState.posts = []
+  workerState.throwOnConstruct = false
+  workerState.throwOnPost = false
   // Drop any handle left over by a previous test before counting opens.
   closeSharedFamilyDatabases()
   state.openResult = { db: fakeDb }
@@ -72,6 +137,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  disposeFamilyUsageWorker()
   closeSharedFamilyDatabases()
   for (const spy of spies) spy.mockRestore()
   spies = []
@@ -321,5 +387,330 @@ describe("modelStatsFromBreakdown", () => {
 
   it("returns an empty array for an empty breakdown", () => {
     expect(modelStatsFromBreakdown([])).toEqual([])
+  })
+})
+
+describe("warmSharedFamilyDatabase", () => {
+  it("opens and caches the read-only handle without querying", () => {
+    state.totals = totals()
+
+    expect(warmSharedFamilyDatabase("/virtual/db")).toBe(true)
+    expect(state.openCalls).toBe(1)
+
+    // Warmed handle is the same one the loader reuses (no second open).
+    expect(loadFamilyUsageShared("root", "/virtual/db")).not.toBeNull()
+    expect(state.openCalls).toBe(1)
+  })
+
+  it("reports false (never throws) when the database cannot be opened", () => {
+    state.openResult = { db: null, error: "missing" }
+    expect(warmSharedFamilyDatabase("/virtual/db")).toBe(false)
+    expect(warmSharedFamilyDatabase("/virtual/db")).toBe(false)
+    // Failed opens are not cached: each warm-up retries.
+    expect(state.openCalls).toBe(2)
+  })
+})
+
+describe("requestFamilyUsage transport", () => {
+  function worker(): FakeWorker {
+    const instance = workerState.instances[workerState.instances.length - 1]
+    if (!instance) throw new Error("worker was not constructed")
+    return instance
+  }
+
+  function familyPosts() {
+    return workerState.posts.filter((post) => post.type === "family")
+  }
+
+  function respond(response: Record<string, unknown>) {
+    worker().emit("message", response)
+  }
+
+  it("resolves through the synchronous shared loader while disabled", async () => {
+    state.totals = totals()
+    state.breakdown = breakdown()
+
+    const snapshot = await requestFamilyUsage("root")
+
+    expect(snapshot).toEqual({ totals: totals(), breakdown: breakdown() })
+    expect(state.openCalls).toBe(1)
+    expect(workerState.instances).toHaveLength(0)
+  })
+
+  it("resolves null for an empty session id without spawning or opening", async () => {
+    expect(await requestFamilyUsage("")).toBeNull()
+    expect(workerState.instances).toHaveLength(0)
+    expect(state.openCalls).toBe(0)
+  })
+
+  it("does not warm until the TUI entrypoint enables the worker", () => {
+    warmFamilyUsageWorker("/virtual/db")
+    warmFamilyUsageWorker("/virtual/db")
+    expect(workerState.instances).toHaveLength(0)
+    expect(workerState.posts).toHaveLength(0)
+
+    enableFamilyUsageWorker()
+    warmFamilyUsageWorker("/virtual/db")
+
+    expect(workerState.instances).toHaveLength(1)
+    expect(workerState.posts).toEqual([{ type: "warm", dbPath: "/virtual/db" }])
+    // A background data worker must not keep the host process alive.
+    expect(worker().unrefCalls).toBe(1)
+  })
+
+  it("round-trips a family request through the worker without opening the DB on this thread", async () => {
+    enableFamilyUsageWorker()
+    state.totals = totals()
+    state.breakdown = breakdown()
+
+    const pending = requestFamilyUsage("root", "/virtual/db")
+
+    const [post] = familyPosts()
+    expect(post).toMatchObject({ type: "family", sessionID: "root", dbPath: "/virtual/db" })
+    expect(typeof post.id).toBe("number")
+    expect(state.openCalls).toBe(0)
+
+    const snapshot = { totals: totals({ cost: 42 }), breakdown: breakdown() }
+    respond({ type: "family", id: post.id, ok: true, snapshot })
+
+    await expect(pending).resolves.toEqual(snapshot)
+    expect(state.openCalls).toBe(0)
+  })
+
+  it("routes concurrent sidebar + analyze requests by id, regardless of reply order", async () => {
+    enableFamilyUsageWorker()
+
+    const sidebar = requestFamilyUsage("sidebar")
+    const analyze = requestFamilyUsage("analyze")
+    const [sidebarPost, analyzePost] = familyPosts()
+    expect(sidebarPost.sessionID).toBe("sidebar")
+    expect(analyzePost.sessionID).toBe("analyze")
+    expect(sidebarPost.id).not.toBe(analyzePost.id)
+
+    const sidebarSnapshot = { totals: totals({ sessionID: "sidebar", cost: 1 }), breakdown: breakdown() }
+    const analyzeSnapshot = { totals: totals({ sessionID: "analyze", cost: 2 }), breakdown: breakdown() }
+
+    // Reverse order: the transport must match replies by id, not arrival.
+    respond({ type: "family", id: analyzePost.id, ok: true, snapshot: analyzeSnapshot })
+    respond({ type: "family", id: sidebarPost.id, ok: true, snapshot: sidebarSnapshot })
+
+    await expect(sidebar).resolves.toEqual(sidebarSnapshot)
+    await expect(analyze).resolves.toEqual(analyzeSnapshot)
+  })
+
+  it("resolves null when the worker reports a failed family query", async () => {
+    enableFamilyUsageWorker()
+    state.totals = totals()
+
+    const pending = requestFamilyUsage("root")
+    const [post] = familyPosts()
+    respond({ type: "family", id: post.id, ok: false, error: "boom" })
+
+    await expect(pending).resolves.toBeNull()
+    // A worker-reported query failure is not a reason to query on this thread.
+    expect(state.openCalls).toBe(0)
+  })
+
+  it("falls back to the synchronous loader when the worker emits an error", async () => {
+    enableFamilyUsageWorker()
+    state.totals = totals()
+    state.breakdown = breakdown()
+
+    const pending = requestFamilyUsage("root")
+    expect(familyPosts()).toHaveLength(1)
+    worker().emit("error", new Error("thread died"))
+
+    await expect(pending).resolves.toEqual({ totals: totals(), breakdown: breakdown() })
+    expect(state.openCalls).toBe(1)
+
+    // The dead worker stays dead: later requests never spawn another.
+    const instances = workerState.instances.length
+    await expect(requestFamilyUsage("root")).resolves.toEqual({
+      totals: totals(),
+      breakdown: breakdown(),
+    })
+    expect(workerState.instances).toHaveLength(instances)
+  })
+
+  it("resolves pending work synchronously when the worker exits non-zero", async () => {
+    enableFamilyUsageWorker()
+    state.totals = totals()
+    state.breakdown = breakdown()
+
+    const pending = requestFamilyUsage("root")
+    worker().emit("exit", 1)
+
+    await expect(pending).resolves.toEqual({ totals: totals(), breakdown: breakdown() })
+    expect(state.openCalls).toBe(1)
+
+    // Marked unavailable for the rest of the process.
+    const instances = workerState.instances.length
+    await requestFamilyUsage("root")
+    expect(workerState.instances).toHaveLength(instances)
+  })
+
+  it("falls back when the request cannot even be posted", async () => {
+    enableFamilyUsageWorker()
+    state.totals = totals()
+    state.breakdown = breakdown()
+    workerState.throwOnPost = true
+
+    await expect(requestFamilyUsage("root")).resolves.toEqual({
+      totals: totals(),
+      breakdown: breakdown(),
+    })
+    expect(state.openCalls).toBe(1)
+
+    // The failed transport is retired after the throw.
+    const instances = workerState.instances.length
+    await requestFamilyUsage("root")
+    expect(workerState.instances).toHaveLength(instances)
+  })
+
+  it("falls back when the worker cannot be constructed", async () => {
+    enableFamilyUsageWorker()
+    state.totals = totals()
+    state.breakdown = breakdown()
+    workerState.throwOnConstruct = true
+
+    await expect(requestFamilyUsage("root")).resolves.toEqual({
+      totals: totals(),
+      breakdown: breakdown(),
+    })
+    expect(state.openCalls).toBe(1)
+    expect(workerState.instances).toHaveLength(0)
+  })
+
+  it("terminates the worker and answers pending requests on dispose", async () => {
+    enableFamilyUsageWorker()
+    state.totals = totals()
+    state.breakdown = breakdown()
+
+    const pending = requestFamilyUsage("root")
+    const instance = worker()
+
+    disposeFamilyUsageWorker()
+
+    expect(instance.terminated).toBe(true)
+    await expect(pending).resolves.toEqual({ totals: totals(), breakdown: breakdown() })
+
+    // A later request spawns a fresh worker (the cached handle died with it).
+    const revived = requestFamilyUsage("root")
+    expect(workerState.instances).toHaveLength(2)
+    const [post] = familyPosts().slice(-1)
+    respond({ type: "family", id: post.id, ok: true, snapshot: null })
+    await expect(revived).resolves.toBeNull()
+  })
+})
+
+describe("requestSidebarAggregatesSeed transport", () => {
+  function worker(): FakeWorker {
+    const instance = workerState.instances[workerState.instances.length - 1]
+    if (!instance) throw new Error("worker was not constructed")
+    return instance
+  }
+
+  function seedPosts() {
+    return workerState.posts.filter((post) => post.type === "seed")
+  }
+
+  it("returns false without spawning a worker until the TUI entrypoint enables it", () => {
+    // A fresh module instance is the "disabled" baseline: this file's shared
+    // instance has already been enabled by the transport suite above.
+    const fresh = require(join(root, "v2", "family-data.ts") + "?seed-disabled") as typeof import("@model-usage/v2/family-data")
+
+    expect(fresh.requestSidebarAggregatesSeed("/virtual/aggregates.db", "/virtual/host.db")).toBe(false)
+    expect(workerState.instances).toHaveLength(0)
+    expect(workerState.posts).toHaveLength(0)
+  })
+
+  it("posts the seed with both database paths and reports that the worker took it", () => {
+    enableFamilyUsageWorker()
+
+    expect(requestSidebarAggregatesSeed("/virtual/aggregates.db", "/virtual/host.db")).toBe(true)
+
+    expect(workerState.instances).toHaveLength(1)
+    expect(seedPosts()).toEqual([
+      { type: "seed", aggregateDbPath: "/virtual/aggregates.db", dbPath: "/virtual/host.db" },
+    ])
+    expect(worker().unrefCalls).toBe(1)
+
+    // Every later seed reuses the one background thread.
+    expect(requestSidebarAggregatesSeed("/virtual/aggregates.db", "/virtual/host.db")).toBe(true)
+    expect(workerState.instances).toHaveLength(1)
+    expect(seedPosts()).toHaveLength(2)
+  })
+
+  it("returns false (for a later synchronous fallback) when the worker cannot be constructed", () => {
+    enableFamilyUsageWorker()
+    workerState.throwOnConstruct = true
+
+    expect(requestSidebarAggregatesSeed("/virtual/aggregates.db", "/virtual/host.db")).toBe(false)
+    expect(workerState.instances).toHaveLength(0)
+    expect(workerState.posts).toHaveLength(0)
+  })
+
+  it("returns false and retires the worker when posting the seed throws", async () => {
+    enableFamilyUsageWorker()
+    workerState.throwOnPost = true
+
+    expect(requestSidebarAggregatesSeed("/virtual/aggregates.db", "/virtual/host.db")).toBe(false)
+
+    // The failed transport is retired: family loads answer on this thread and
+    // never spawn a replacement.
+    state.totals = totals()
+    state.breakdown = breakdown()
+    await expect(requestFamilyUsage("root")).resolves.toEqual({
+      totals: totals(),
+      breakdown: breakdown(),
+    })
+    expect(state.openCalls).toBe(1)
+    expect(workerState.instances).toHaveLength(1)
+  })
+
+  it("ignores the seed reply and leaves family requests to resolve by id", async () => {
+    enableFamilyUsageWorker()
+    requestSidebarAggregatesSeed("/virtual/aggregates.db", "/virtual/host.db")
+    const pending = requestFamilyUsage("root")
+    const familyPost = workerState.posts.find((post) => post.type === "family")!
+
+    // The seed acknowledgement must not be mistaken for a family reply.
+    worker().emit("message", { type: "seed", ok: true })
+
+    const snapshot = { totals: totals({ cost: 7 }), breakdown: breakdown() }
+    worker().emit("message", { type: "family", id: familyPost.id, ok: true, snapshot })
+
+    await expect(pending).resolves.toEqual(snapshot)
+  })
+
+  it("reports a failed seed without marking the family transport unusable", async () => {
+    enableFamilyUsageWorker()
+    requestSidebarAggregatesSeed("/virtual/aggregates.db", "/virtual/host.db")
+
+    worker().emit("message", { type: "seed", ok: false })
+
+    // A seed failure is informational: family requests still round-trip.
+    const pending = requestFamilyUsage("root")
+    const familyPost = workerState.posts.find((post) => post.type === "family")!
+    const snapshot = { totals: totals(), breakdown: breakdown() }
+    worker().emit("message", { type: "family", id: familyPost.id, ok: true, snapshot })
+
+    await expect(pending).resolves.toEqual(snapshot)
+  })
+
+  it("answers pending family work synchronously when the seeded worker dies", async () => {
+    enableFamilyUsageWorker()
+    state.totals = totals()
+    state.breakdown = breakdown()
+    requestSidebarAggregatesSeed("/virtual/aggregates.db", "/virtual/host.db")
+
+    const pending = requestFamilyUsage("root")
+    worker().emit("error", new Error("seed thread died"))
+
+    await expect(pending).resolves.toEqual({ totals: totals(), breakdown: breakdown() })
+    expect(state.openCalls).toBe(1)
+
+    // The next seed reports false so the TUI defers the synchronous fallback.
+    expect(requestSidebarAggregatesSeed("/virtual/aggregates.db", "/virtual/host.db")).toBe(false)
   })
 })

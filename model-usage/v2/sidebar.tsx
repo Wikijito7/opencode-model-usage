@@ -53,6 +53,38 @@ import {
 
 const log = logFn
 
+// Optional timing instrumentation for the slow 20k→32k→90M family climb.
+// Off by default: the helper stays, the forced logging does not run hot paths.
+const FORCE_DEBUG_FAMILY_TIMING = false
+
+function familyTiming(label: string, detail?: unknown): void {
+  if (!FORCE_DEBUG_FAMILY_TIMING) return
+  const stamp = `[family-timing] t=${Date.now()} perf=${performance.now().toFixed(1)}ms`
+  if (detail === undefined) {
+    log(`${stamp} ${label}`)
+    return
+  }
+  let serialized: string
+  try {
+    serialized = JSON.stringify(detail)
+  } catch {
+    serialized = String(detail)
+  }
+  log(`${stamp} ${label}`, serialized)
+}
+
+function totalsDetail(totals: SidebarTotals): Record<string, number> {
+  return {
+    peakInput: totals.peakInputTokens,
+    nonCachedInput: totals.nonCachedInput,
+    output: totals.outputTokens,
+    cacheRead: totals.cacheRead,
+    cacheWrite: totals.cacheWrite,
+    inputCost: +totals.inputCost.toFixed(6),
+    outputCost: +totals.outputCost.toFixed(6),
+  }
+}
+
 /** How often the (cheap) telemetry fingerprint may trigger a totals rebuild. */
 const TOTALS_THROTTLE_MS = 200
 
@@ -181,6 +213,17 @@ export interface UsageSidebarProps {
    * DB refresh lands — falls back to the in-memory aggregation below.
    */
   familyTotals?: SidebarTotals | (() => SidebarTotals | null) | null
+  /**
+   * Price index built once by the DB wrapper from the same model catalog. When
+   * provided, the in-memory fallback reuses it instead of rebuilding an
+   * identical Map on every catalog change.
+   */
+  pricingLookup?: PricingLookup | (() => PricingLookup) | null
+}
+
+function readProvidedPricing(value: UsageSidebarProps["pricingLookup"]): PricingLookup | null {
+  if (typeof value === "function") return value()
+  return value ?? null
 }
 
 function readInjectedTotals(value: UsageSidebarProps["familyTotals"]): SidebarTotals | null {
@@ -202,11 +245,14 @@ function UsageSidebar(props: UsageSidebarProps) {
     () => isOpencodeGoModel(currentModel() ?? "") || isOpencodeGoModel(currentProvider() ?? ""),
   )
 
-  // Pricing is rebuilt only when the location's model catalog changes, never
-  // per streaming delta. The lookup is a Map so per-message resolution is O(1).
-  const pricing = createMemo<PricingLookup>(() =>
-    buildPricingLookup(toPricing(props.context.data.location.model.list(props.context.location))),
-  )
+  // Pricing is built only when the location's model catalog changes, never per
+  // streaming delta, and only when the wrapper did not hand us its index. The
+  // lookup is a Map so per-message resolution is O(1).
+  const pricing = createMemo<PricingLookup>(() => {
+    const provided = readProvidedPricing(props.pricingLookup)
+    if (provided) return provided
+    return buildPricingLookup(toPricing(props.context.data.location.model.list(props.context.location)))
+  })
 
   const familyIDs = createMemo(() => {
     const family = props.context.data.session.family(props.session_id)
@@ -221,7 +267,7 @@ function UsageSidebar(props: UsageSidebarProps) {
    * input) and the message count are touched here. This keeps the expensive
    * aggregation from re-running on every delta.
    */
-  const totalsFingerprint = createMemo(() => {
+  function totalsFingerprint(): string {
     let count = 0
     let input = 0
     let output = 0
@@ -252,13 +298,14 @@ function UsageSidebar(props: UsageSidebarProps) {
       }
     }
     return `${count}:${input}:${output}:${read}:${write}:${cost}:${modelKeys.join(",")}`
-  })
+  }
 
   const [totals, setTotals] = createSignal<SidebarTotals>(EMPTY_SIDEBAR_TOTALS)
 
   function computeTotalsNow() {
     const injected = readInjectedTotals(props.familyTotals)
     if (injected) {
+      familyTiming("setTotals injected", totalsDetail(injected))
       setTotals(injected)
       return
     }
@@ -270,7 +317,9 @@ function UsageSidebar(props: UsageSidebarProps) {
       const messages = props.context.data.session.message.list(id) ?? []
       perSession.push(computeV2SidebarTotals(messages, lookup))
     }
-    setTotals(sumSidebarTotals(perSession))
+    const totals = sumSidebarTotals(perSession)
+    familyTiming("setTotals in-memory", { sessions: perSession.length, ...totalsDetail(totals) })
+    setTotals(totals)
   }
 
   let totalsTimer: ReturnType<typeof setTimeout> | undefined
@@ -293,13 +342,24 @@ function UsageSidebar(props: UsageSidebarProps) {
   }
 
   createEffect(() => {
+    props.session_id
+    // Read the injected accessor first: while the DB family totals are present
+    // they are authoritative, so the expensive in-memory scan (fingerprint over
+    // every assistant message + pricing resolution) is skipped entirely. When
+    // they become `null` (first paint, session switch, DB gone) this effect
+    // re-runs through the accessor and falls back to the aggregation below.
+    const injected = readInjectedTotals(props.familyTotals)
+    if (injected) {
+      familyTiming("setTotals injected (effect)", totalsDetail(injected))
+      setTotals(injected)
+      return
+    }
+
     // Track the cheap inputs only; the heavy work is scheduled untracked.
     totalsFingerprint()
     pricing()
     familyIDs()
     props.session_id
-    const injected = props.familyTotals
-    if (typeof injected === "function") injected()
     untrack(scheduleTotals)
   })
 

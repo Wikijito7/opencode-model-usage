@@ -13,7 +13,22 @@ import { join } from "node:path"
  * instead of on OpenTUI rendering.
  */
 
-const analyzeDomainPath = join(import.meta.dir, "..", "..", "..", "model-usage", "analyze-domain.ts")
+const root = join(import.meta.dir, "..", "..", "..", "model-usage")
+const analyzeDomainPath = join(root, "analyze-domain.ts")
+
+/**
+ * Family aggregates are the authoritative DB layer, requested asynchronously
+ * after the in-memory analysis paints. Virtualize the boundary so tests can
+ * hold the response, resolve it late, or resolve it with a snapshot.
+ */
+const familyState = {
+  requests: [] as string[],
+  syncCalls: 0,
+  /** When true the request stays pending until its resolver is called. */
+  deferred: false,
+  snapshot: null as unknown,
+  pending: [] as Array<{ sessionID: string; resolve: (snapshot: unknown) => void }>,
+}
 
 const state = {
   analyzeCalls: 0,
@@ -58,6 +73,40 @@ mock.module(analyzeDomainPath, () => ({
   },
 }))
 
+mock.module(join(root, "v2", "family-data.ts"), () => ({
+  loadFamilyUsage: () => {
+    familyState.syncCalls++
+    return familyState.snapshot
+  },
+  loadFamilyUsageShared: () => null,
+  closeSharedFamilyDatabases: () => {},
+  warmSharedFamilyDatabase: () => false,
+  enableFamilyUsageWorker: () => {},
+  warmFamilyUsageWorker: () => {},
+  disposeFamilyUsageWorker: () => {},
+  requestFamilyUsage: (sessionID: string) => {
+    familyState.requests.push(sessionID)
+    if (!familyState.deferred) return Promise.resolve(familyState.snapshot)
+    return new Promise<unknown>((resolve) => {
+      familyState.pending.push({ sessionID, resolve })
+    })
+  },
+  modelStatsFromBreakdown: (breakdown: readonly Record<string, any>[]) =>
+    breakdown.map((row) => ({
+      providerID: row.providerID,
+      modelID: row.modelID,
+      msgCount: row.messages ?? 0,
+      inputTokens: row.tokensInput ?? 0,
+      outputTokens: row.tokensOutput ?? 0,
+      cacheRead: row.tokensCacheRead ?? 0,
+      cacheWrite: row.tokensCacheWrite ?? 0,
+      reasoningTokens: row.tokensReasoning ?? 0,
+      cost: row.cost ?? 0,
+      visibleOutputTokens: row.tokensOutput ?? 0,
+      peakInputTokens: 0,
+    })),
+}))
+
 mock.module("@opentui/solid/jsx-dev-runtime", () => ({
   Fragment: Symbol("Fragment"),
   jsxDEV: (type: unknown, props: Record<string, unknown>) => ({ type, props }),
@@ -70,6 +119,13 @@ mock.module("@opentui/core", () => ({
     constructor(..._args: unknown[]) {}
   },
 }))
+
+/**
+ * Mount callbacks run on the first paint only: the mocked renderer re-invokes
+ * the dialog's render callback for later reads, while a real component mounts
+ * once. Honoring every re-render would schedule duplicate first-load ticks.
+ */
+const solidMockState = { allowMount: false }
 
 mock.module("solid-js", () => {
   const noop = () => {}
@@ -86,7 +142,9 @@ mock.module("solid-js", () => {
     createSignal,
     createMemo: (fn: () => unknown) => fn,
     createEffect: noop,
-    onMount: (fn: () => void) => fn(),
+    onMount: (fn: () => void) => {
+      if (solidMockState.allowMount) fn()
+    },
     onCleanup: noop,
     createRoot: (fn: (dispose: () => void) => unknown) => fn(noop),
     Show: () => null,
@@ -106,6 +164,13 @@ beforeEach(() => {
   state.baselineCalls = 0
   state.overrideCalls = 0
   state.lastLegacyMessageCount = -1
+
+  familyState.requests = []
+  familyState.syncCalls = 0
+  familyState.deferred = false
+  familyState.snapshot = null
+  familyState.pending = []
+  solidMockState.allowMount = false
 })
 
 /** Flatten every string/number reachable through the mocked JSX descriptors. */
@@ -131,6 +196,10 @@ interface Harness {
   context: any
   setMessages: (messages: unknown[]) => void
   getTree: () => unknown
+  /** Re-run the captured render callback so signals are re-read. */
+  paint: () => void
+  /** Run a key-layer command registered by the open dialog. */
+  runCommand: (name: string) => void
   close: () => void
   timers: Array<() => void>
   fireInterval: () => void
@@ -140,9 +209,23 @@ interface Harness {
 function makeHarness(): Harness {
   let messages: unknown[] = []
   let tree: unknown = null
+  let renderFn: (() => unknown) | null = null
   let closeCb: (() => void) | null = null
   let intervalCb: (() => void) | null = null
+  let keyLayer: any = null
+  let firstPaint = true
   const timers: Array<() => void> = []
+
+  const paint = () => {
+    if (!renderFn) throw new Error("render callback was not captured")
+    solidMockState.allowMount = firstPaint
+    try {
+      tree = renderFn()
+    } finally {
+      solidMockState.allowMount = false
+      firstPaint = false
+    }
+  }
 
   const originalSetTimeout = globalThis.setTimeout
   const originalSetInterval = globalThis.setInterval
@@ -171,14 +254,18 @@ function makeHarness(): Harness {
     },
     dialog: {
       show: (render: () => unknown, onClose?: () => void) => {
-        tree = render()
+        renderFn = render
         closeCb = onClose ?? null
+        paint()
       },
       set: () => {},
       clear: () => {},
     },
     registerCommand: () => () => {},
-    keymapLayer: () => () => {},
+    keymapLayer: (config: unknown) => {
+      keyLayer = config
+      return () => {}
+    },
   }
 
   const context: any = {
@@ -191,6 +278,12 @@ function makeHarness(): Harness {
     context,
     setMessages: (next) => { messages = next },
     getTree: () => tree,
+    paint,
+    runCommand: (name) => {
+      const entry = keyLayer?.commands?.find((c: { name: string }) => c.name === name)
+      if (!entry) throw new Error(`command not registered: ${name}`)
+      entry.run()
+    },
     close: () => closeCb?.(),
     timers,
     fireInterval: () => {
@@ -253,6 +346,12 @@ describe("analyze message fingerprint + settle pass", () => {
 
       analyze.openAnalyze(h.context, h.host, "ses_test")
 
+      // First analysis is deferred one tick so the dialog shell paints first.
+      expect(state.analyzeCalls).toBe(0)
+      expect(collectText(h.getTree()).join("")).toContain("Loading session messages")
+      h.timers[0]()
+      h.paint()
+
       expect(state.analyzeCalls).toBe(1)
       expect(state.snapshotCalls).toBe(1)
       expect(state.baselineCalls).toBe(1)
@@ -304,6 +403,126 @@ describe("analyze message fingerprint + settle pass", () => {
       expect(state.analyzeCalls).toBe(0)
       expect(state.snapshotCalls).toBe(0)
       expect(collectText(h.getTree()).join("")).toContain("No active session")
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+})
+
+describe("analyze authoritative family aggregates", () => {
+  const user = { id: "u1", type: "user", text: "hello" }
+  const assistant = {
+    id: "a1",
+    type: "assistant",
+    model: { id: "m", providerID: "p" },
+    tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+    cost: 0,
+    content: [{ type: "text", text: "hi" }],
+  }
+
+  function familySnapshot(outputTokens: number, cost: number) {
+    return {
+      totals: {
+        sessionID: "ses_test",
+        sessionCount: 1,
+        cost,
+        tokensInput: 1_000,
+        tokensOutput: outputTokens,
+        tokensReasoning: 0,
+        tokensCacheRead: 0,
+        tokensCacheWrite: 0,
+        tokens: 1_000 + outputTokens,
+      },
+      breakdown: [
+        {
+          providerID: "anthropic",
+          modelID: "claude",
+          cost,
+          tokensInput: 1_000,
+          tokensOutput: outputTokens,
+          tokensCacheRead: 0,
+          tokensCacheWrite: 0,
+          tokensReasoning: 0,
+          tokens: 1_000 + outputTokens,
+          messages: 2,
+        },
+      ],
+    }
+  }
+
+  async function flushMicrotasks() {
+    // The request resolution and the `.then(apply)` land on successive ticks.
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+
+  it("patches model stats and session cost after the in-memory analysis paints", async () => {
+    const h = makeHarness()
+    try {
+      h.setMessages([user, assistant])
+      familyState.deferred = true
+      analyze.openAnalyze(h.context, h.host, "ses_test")
+      h.timers[0]()
+      h.paint()
+
+      // In-memory analysis is already visible; the DB family request is in
+      // flight and no Models tab exists yet.
+      expect(state.analyzeCalls).toBe(1)
+      expect(familyState.requests).toEqual(["ses_test"])
+      expect(collectText(h.getTree()).join("")).not.toContain("Models")
+
+      familyState.pending[0].resolve(familySnapshot(500, 2.5))
+      await flushMicrotasks()
+      h.paint()
+
+      const text = collectText(h.getTree()).join("")
+      expect(text).toContain("Models")
+
+      // The session cost is the authoritative DB total, not the in-memory 0.
+      h.runCommand("analyze.tabRight") // context → models
+      h.runCommand("analyze.tabRight") // models → extra
+      h.paint()
+      expect(collectText(h.getTree()).join("")).toContain("Session cost: $2.50")
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+
+  it("drops a superseded family response so an older request cannot repaint", async () => {
+    const h = makeHarness()
+    try {
+      h.setMessages([user, assistant])
+      familyState.deferred = true
+      analyze.openAnalyze(h.context, h.host, "ses_test")
+      h.timers[0]()
+      h.paint()
+      expect(familyState.pending).toHaveLength(1)
+
+      // A message change triggers a newer analysis + family request.
+      h.setMessages([user, assistant, { ...assistant, id: "a2" }])
+      h.fireInterval()
+      expect(state.analyzeCalls).toBe(2)
+      expect(familyState.pending).toHaveLength(2)
+
+      // Resolve the OLD request first: its sequence is stale and must be
+      // discarded. Resolve the new one last with different numbers.
+      familyState.pending[0].resolve(familySnapshot(111, 1))
+      await flushMicrotasks()
+      h.paint()
+      expect(collectText(h.getTree()).join("")).not.toContain("Models")
+
+      familyState.pending[1].resolve(familySnapshot(222, 9.5))
+      await flushMicrotasks()
+      h.paint()
+      expect(collectText(h.getTree()).join("")).toContain("Models")
+
+      h.runCommand("analyze.tabRight")
+      h.runCommand("analyze.tabRight")
+      h.paint()
+      expect(collectText(h.getTree()).join("")).toContain("Session cost: $9.50")
     } finally {
       h.close()
       h.restore()
