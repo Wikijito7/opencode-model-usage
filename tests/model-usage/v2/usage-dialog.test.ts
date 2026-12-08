@@ -43,6 +43,12 @@ const dbState = {
   topSessionCalls: 0,
 }
 
+const backendState = {
+  /** The handle the deferred open returns. `null` simulates an unreadable DB. */
+  openResult: { db: { close: () => {} } as { close: () => void } | null, error: null as string | null },
+  openCalls: 0,
+}
+
 /**
  * Records the reference instants passed to `computeTrendSeries` so the dialog's
  * follow/lock clock policy can be asserted without inspecting Solid internals.
@@ -120,7 +126,10 @@ mock.module(join(root, "v2", "backend.ts"), () => ({
   SQLITE_FALLBACK_NOTE: "sqlite fallback",
   sqliteDbStatus: () => "available",
   selectUsageBackend: () => "sqlite",
-  openUsageDatabase: () => ({ db: { close: () => {} }, error: null }),
+  openUsageDatabase: () => {
+    backendState.openCalls++
+    return backendState.openResult
+  },
 }))
 
 const scrollDims = {
@@ -155,6 +164,15 @@ mock.module("@opentui/core", () => ({
   },
 }))
 
+/**
+ * The mocked renderer re-runs the dialog render callback on every paint, while
+ * a real Solid component mounts exactly once. Mount callbacks are therefore
+ * only honored during a component's first paint (the harness owns the flag), so
+ * a re-paint used to read updated text does not schedule a second data load
+ * (which would pollute the timer assertions).
+ */
+const solidMockState = { allowMount: false }
+
 mock.module("solid-js", () => {
   const noop = () => {}
   const createSignal = <T,>(value: T): [() => T, (next: T | ((prev: T) => T)) => void] => {
@@ -170,7 +188,10 @@ mock.module("solid-js", () => {
     createSignal,
     createMemo: (fn: () => unknown) => fn,
     createEffect: noop,
-    onMount: (fn: () => void) => fn(),
+    onMount: (fn: () => void) => {
+      if (!solidMockState.allowMount) return
+      fn()
+    },
     onCleanup: noop,
     createRoot: (fn: (dispose: () => void) => unknown) => fn(noop),
     Show: () => null,
@@ -213,6 +234,10 @@ beforeEach(() => {
   dbState.earliestCalls = 0
   dbState.dailyCalls = 0
   dbState.topSessionCalls = 0
+
+  backendState.openResult = { db: { close: () => {} }, error: null }
+  backendState.openCalls = 0
+  solidMockState.allowMount = false
 })
 
 afterAll(() => {
@@ -276,10 +301,21 @@ function monthRow(
 interface Harness {
   host: any
   context: any
-  run: () => Promise<void>
+  /**
+   * Open the dialog. By default this also runs the deferred first load (the
+   * dialog paints its loading state, then the next tick opens SQLite and
+   * queries); pass `{ deferLoad: true }` to inspect that pre-load paint.
+   */
+  run: (opts?: { deferLoad?: boolean }) => Promise<void>
   runCommand: (name: string) => Promise<void>
   getTree: () => unknown
   getRender: () => (() => unknown) | null
+  /** Re-run the captured render callback so signals are re-read. */
+  paint: () => void
+  /** Fire the newest not-yet-fired timer with the given delay. */
+  firePending: (ms: number) => void
+  /** Delays of timers that were scheduled but never fired. */
+  pendingDelays: () => number[]
   close: () => void
   timers: Array<() => void>
   timerDelays: number[]
@@ -294,6 +330,31 @@ function makeHarness(): Harness {
   let keyLayer: any = null
   const timers: Array<() => void> = []
   const timerDelays: number[] = []
+  /** Indices already executed through `firePending` (direct calls are untracked). */
+  const firedTimers = new Set<number>()
+  let firstPaint = true
+  const paint = () => {
+    if (!renderFn) throw new Error("render callback was not captured")
+    // Mount callbacks belong to the first paint only (see `solidMockState`).
+    solidMockState.allowMount = firstPaint
+    try {
+      tree = renderFn()
+    } finally {
+      solidMockState.allowMount = false
+      firstPaint = false
+    }
+  }
+  const firePending = (ms: number) => {
+    for (let i = timers.length - 1; i >= 0; i--) {
+      if (timerDelays[i] === ms && !firedTimers.has(i)) {
+        firedTimers.add(i)
+        timers[i]()
+        return
+      }
+    }
+    throw new Error(`no pending ${ms}ms timer`)
+  }
+  const pendingDelays = () => timerDelays.filter((_, i) => !firedTimers.has(i))
 
   const originalSetTimeout = globalThis.setTimeout
   globalThis.setTimeout = ((cb: () => void, ms?: number) => {
@@ -319,8 +380,8 @@ function makeHarness(): Harness {
     dialog: {
       show: (render: () => unknown, onClose?: () => void) => {
         renderFn = render
-        tree = render()
         closeCb = onClose ?? null
+        paint()
       },
       set: () => {},
       clear: () => {},
@@ -343,10 +404,14 @@ function makeHarness(): Harness {
   return {
     host,
     context,
-    run: async () => {
+    run: async (opts) => {
       usage.registerUsageCommand(context, host)
       if (!command) throw new Error("usage command was not registered")
       await command.run()
+      if (opts?.deferLoad) return
+      // First load is deferred one tick: run it and repaint with the result.
+      firePending(0)
+      paint()
     },
     runCommand: async (name: string) => {
       const entry = keyLayer?.commands?.find((c: { name: string }) => c.name === name)
@@ -355,6 +420,9 @@ function makeHarness(): Harness {
     },
     getTree: () => tree,
     getRender: () => renderFn,
+    paint,
+    firePending,
+    pendingDelays,
     close: () => closeCb?.(),
     timers,
     timerDelays,
@@ -363,6 +431,59 @@ function makeHarness(): Harness {
     },
   }
 }
+
+describe("usage deferred first load", () => {
+  it("paints the loading state before the DB is opened and the first scan runs", async () => {
+    dbState.rawRows = [monthRow("anthropic", "claude", 100, 50, 0.25)]
+    const h = makeHarness()
+    try {
+      await h.run({ deferLoad: true })
+
+      // Paint-first: the dialog is visible with no database work done yet.
+      expect(collectText(h.getTree()).join("")).toContain("Loading usage data")
+      expect(backendState.openCalls).toBe(0)
+      expect(dbState.rawRowCalls).toBe(0)
+      expect(h.pendingDelays()).toContain(0)
+
+      // The deferred tick opens the DB, scans once and repaints with totals.
+      h.firePending(0)
+      h.paint()
+
+      expect(backendState.openCalls).toBe(1)
+      expect(dbState.rawRowCalls).toBe(1)
+      const text = collectText(h.getTree()).join("")
+      expect(text).not.toContain("Loading usage data")
+      expect(text).toContain("Total: 150 tokens ($0.25)")
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+
+  it("surfaces an open failure from the deferred tick instead of loading forever", async () => {
+    backendState.openResult = { db: null, error: "disk on fire" }
+    dbState.rawRows = [monthRow("anthropic", "claude", 100, 50, 0.25)]
+    const h = makeHarness()
+    try {
+      await h.run({ deferLoad: true })
+      expect(collectText(h.getTree()).join("")).toContain("Loading usage data")
+      expect(backendState.openCalls).toBe(0)
+
+      h.firePending(0)
+      h.paint()
+
+      expect(backendState.openCalls).toBe(1)
+      expect(dbState.rawRowCalls).toBe(0)
+      const text = collectText(h.getTree()).join("")
+      expect(text).toContain("Error Fetching Usage")
+      expect(text).toContain("disk on fire")
+      expect(text).not.toContain("Loading usage data")
+    } finally {
+      h.close()
+      h.restore()
+    }
+  })
+})
 
 describe("usage month view", () => {
   it("builds a month from a single raw-row scan and reuses it for the model totals", async () => {
@@ -606,9 +727,8 @@ describe("usage earliest timestamp", () => {
     dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
     const h = makeHarness()
     try {
+      // `run()` flushes the deferred first load, which reads the cache.
       await h.run()
-      // The delayed onMount pass is the last timer registered by run().
-      h.timers[h.timers.length - 1]()
 
       expect(dbState.earliestCalls).toBe(0)
       expect(cacheState.setEarliestCalls).toEqual([])
@@ -625,7 +745,6 @@ describe("usage earliest timestamp", () => {
     const h = makeHarness()
     try {
       await h.run()
-      h.timers[h.timers.length - 1]()
 
       expect(dbState.earliestCalls).toBe(1)
       expect(cacheState.setEarliestCalls).toEqual([Date.UTC(2023, 5, 1)])
@@ -761,10 +880,9 @@ describe("usage overflow hints", () => {
   it("schedules a 50ms recheck after load, sort, trends, session view, and navigation", async () => {
     dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
     await withHarness(async (h) => {
+      // `run()` flushes the deferred first load, which also populates the
+      // min-month offsets so the left arrow can navigate to an older month.
       await h.run()
-      // Run the delayed onMount pass so min-month offsets are populated and
-      // the left-arrow is actually allowed to navigate to an older month.
-      h.timers[h.timers.length - 1]()
 
       const count50 = () => h.timerDelays.filter((ms) => ms === 50).length
       const afterLoad = count50()
@@ -829,23 +947,21 @@ describe("usage backfill queue", () => {
     dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
     const h = makeHarness()
     try {
+      // The initial deferred load builds July and queues the first stale month
+      // without scanning it.
       await h.run()
-      // Initial month view.
       expect(dbState.rawRowCalls).toBe(1)
+      expect(cacheState.updateCalls).toEqual([JULY])
 
-      const timersBeforeBackfill = h.timers.length
-      h.timers[h.timers.length - 1]() // delayed onMount: enqueue + start
-      expect(dbState.rawRowCalls).toBe(1) // only scheduled, not scanned yet
-      expect(h.timers.length).toBe(timersBeforeBackfill + 1)
-
-      h.timers[h.timers.length - 1]() // June
+      h.firePending(0) // June
       expect(dbState.rawRowCalls).toBe(2)
-      expect(h.timers.length).toBe(timersBeforeBackfill + 2)
+      expect(cacheState.updateCalls).toEqual([JULY, JUNE])
 
-      h.timers[h.timers.length - 1]() // May
+      h.firePending(0) // May
       expect(dbState.rawRowCalls).toBe(3)
-      // The queue is now empty, so this tick does not schedule another.
-      expect(h.timers.length).toBe(timersBeforeBackfill + 2)
+
+      // The queue is now empty: a third tick has nothing to run.
+      expect(() => h.firePending(0)).toThrow()
 
       // The current month was built by the initial view, then June and May by
       // the queue; the future month was never scanned.
@@ -867,11 +983,10 @@ describe("usage backfill queue", () => {
     const h = makeHarness()
     try {
       await h.run()
-      const timersBefore = h.timers.length
-      h.timers[h.timers.length - 1]() // delayed onMount
 
-      // Nothing eligible → nothing queued, nothing scheduled, no extra scan.
-      expect(h.timers.length).toBe(timersBefore)
+      // Nothing eligible → nothing queued or scheduled, no extra scan. (The
+      // deferred first load consumed the only 0 ms tick.)
+      expect(h.pendingDelays()).not.toContain(0)
       expect(dbState.rawRowCalls).toBe(1)
       expect(cacheState.updateCalls).toEqual([JULY])
     } finally {
@@ -928,11 +1043,10 @@ describe("usage accounting stale rescan", () => {
       // First paint uses the stale cached split, without touching the DB.
       expect(collectText(h.getTree()).join("")).toContain("Total: 999,999 tokens")
       expect(dbState.rawRowCalls).toBe(0)
+      expect(h.pendingDelays()).toContain(0)
 
-      // A background refresh was scheduled (delay 0) and lands on the next tick.
-      const refreshIndex = h.timerDelays.indexOf(0)
-      expect(refreshIndex).toBeGreaterThanOrEqual(0)
-      h.timers[refreshIndex]()
+      // The background refresh lands on the next tick.
+      h.firePending(0)
 
       expect(dbState.rawRowCalls).toBe(1)
       expect(cacheState.updateCalls).toContain(JULY)
@@ -954,15 +1068,12 @@ describe("usage accounting stale rescan", () => {
     dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
     const h = makeHarness()
     try {
+      // Initial load builds July and queues June without scanning it yet.
       await h.run()
       expect(cacheState.updateCalls).toEqual([JULY])
+      expect(dbState.rawRowCalls).toBe(1)
 
-      const timersBefore = h.timers.length
-      h.timers[h.timers.length - 1]() // delayed onMount: enqueue + start
-      expect(dbState.rawRowCalls).toBe(1) // scheduled, not scanned yet
-      expect(h.timers.length).toBe(timersBefore + 1)
-
-      h.timers[h.timers.length - 1]() // June rebuild
+      h.firePending(0) // June rebuild
       expect(dbState.rawRowCalls).toBe(2)
       expect(cacheState.updateCalls).toEqual([JULY, JUNE])
     } finally {
@@ -979,11 +1090,9 @@ describe("usage accounting stale rescan", () => {
     const h = makeHarness()
     try {
       await h.run()
-      const timersBefore = h.timers.length
-      h.timers[h.timers.length - 1]() // delayed onMount
 
-      // Nothing eligible → nothing queued, nothing scheduled, no extra scan.
-      expect(h.timers.length).toBe(timersBefore)
+      // Nothing eligible → nothing queued or scheduled, no extra scan.
+      expect(h.pendingDelays()).not.toContain(0)
       expect(dbState.rawRowCalls).toBe(1)
       expect(cacheState.updateCalls).toEqual([JULY])
     } finally {
@@ -1002,12 +1111,13 @@ describe("usage accounting stale rescan", () => {
     dbState.rawRows = [monthRow("p", "m", 1, 1, 0)]
     const h = makeHarness()
     try {
+      // Initial load builds July and queues the single June rebuild.
       await h.run()
-      h.timers[h.timers.length - 1]() // delayed onMount: enqueue + start
-      h.timers[h.timers.length - 1]() // June rebuild
+      h.firePending(0) // June rebuild
 
       expect(dbState.rawRowCalls).toBe(2) // July + one June scan
       expect(cacheState.updateCalls).toEqual([JULY, JUNE])
+      expect(() => h.firePending(0)).toThrow() // deduped: nothing else queued
     } finally {
       h.close()
       h.restore()
@@ -1032,14 +1142,11 @@ describe("usage accounting stale rescan", () => {
       await h.runCommand("usage.toggleMode") // month → week
       await h.runCommand("usage.toggleMode") // week → day
 
-      // Capture the queued background refresh before re-rendering: the mocked
-      // render re-runs `onMount`, which schedules its own deferred load.
-      const refreshIndex = h.timerDelays.lastIndexOf(0)
       const staleRender = h.getRender()
       if (!staleRender) throw new Error("render callback was not captured")
       expect(collectText(staleRender()).join("")).toContain("Total: 777,777 tokens")
 
-      h.timers[refreshIndex]() // background day rebuild
+      h.firePending(0) // background day rebuild
       const freshRender = h.getRender()
       if (!freshRender) throw new Error("render callback was not captured")
       expect(collectText(freshRender()).join("")).toContain("Total: 150 tokens")

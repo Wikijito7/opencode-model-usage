@@ -99,33 +99,30 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         return
       }
 
-      const { db: openedDb, error: openError } = openUsageDatabase(dbPath)
-      if (!openedDb) {
-        host.dialog.show(() => (
-          <box paddingLeft={2} paddingRight={2} paddingBottom={1} flexDirection="column" gap={1}>
-            <box flexDirection="row" justifyContent="space-between">
-              <box flexDirection="row" gap={1}>
-                <text fg={fg}><b>Usage</b></text>
-                <text fg={muted}>{"\u2014"} Data unavailable</text>
-              </box>
-              <text fg={muted}>esc</text>
-            </box>
-            <box flexDirection="column" gap={1}>
-              <text fg={red}><b>Usage Data Unavailable</b></text>
-              <text fg={muted}>Could not open database.</text>
-              <text fg={muted}>{openError ?? "Unknown error"}</text>
-            </box>
-          </box>
-        ))
-        host.dialog.set({ size: "medium" })
-        return
+      // Opening SQLite validates the header and schema, and the first cache
+      // read loads `.usage-cache.json` from disk. Both are deferred past the
+      // first paint (see `onMount` below): the dialog renders its loading state
+      // immediately and the database is opened on the next tick.
+      let db: ReturnType<typeof openUsageDatabase>["db"] = null
+      let dbOpenAttempted = false
+      let dbOpenError: string | null = null
+      function ensureDb(): boolean {
+        if (db) return true
+        if (dbOpenAttempted) return false
+        dbOpenAttempted = true
+        const opened = openUsageDatabase(dbPath)
+        db = opened.db
+        if (!db) dbOpenError = opened.error ?? "Unknown error"
+        return db !== null
       }
 
-      let db = openedDb
       let cleanedUp = false
 
-      const cachedEarliest = getCachedEarliestTs()
-      const initOffsets = computeMinOffsets(cachedEarliest, now)
+      // Offsets are corrected on the deferred tick, once the (lazy) disk cache
+      // has been read. Starting at the current period avoids loading the cache
+      // before the first paint; navigation simply cannot page into the past
+      // until the correction lands.
+      const initOffsets = computeMinOffsets(null, now)
       const [minMonthOffset, setMinMonthOffset] = createSignal(initOffsets.minMonthOffset)
       const [minWeekOffset, setMinWeekOffset] = createSignal(initOffsets.minWeekOffset)
       const [minDayOffset, setMinDayOffset] = createSignal(initOffsets.minDayOffset)
@@ -916,15 +913,26 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
               { name: "usage.pageDown", title: "Page Down", run: async () => { handleKey("pagedown") } },
             ],
           })
-          loadData()
+          // Paint-first: the dialog is already rendered with `Loading usage
+          // data…`. Everything below (open + validate SQLite, lazy disk cache,
+          // first query) runs on the next tick.
           setTimeout(() => {
             if (cleanedUp) return
             // Read-only fallback: never create an index or otherwise mutate /
             // lock OpenCode's database. The v2 path only reads.
+            if (!ensureDb()) {
+              setErrorMsg(dbOpenError ?? "Could not open database.")
+              setViewState("error")
+              setHasLoadedOnce(true)
+              return
+            }
             if (!db) return
+            loadData()
             // Reuse the cached earliest timestamp when present: the query scans
             // the assistant rows, so re-running it on every dialog open is pure
-            // waste. Only a cold cache triggers a DB read.
+            // waste. Only a cold cache triggers a DB read. The cache is lazy,
+            // so this read (and the potential DB lookup) is post-paint.
+            const cachedEarliest = getCachedEarliestTs()
             const earliestMs = cachedEarliest ?? getEarliestUsageDate(db)
             if (cachedEarliest == null && earliestMs != null) setCachedEarliestTs(earliestMs)
             if (earliestMs != null) {

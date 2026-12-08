@@ -1,6 +1,5 @@
 import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { log } from "./helpers/debug"
 import { estimateTokens, rawPromptTokens, scaleEntries, estimateVisibleOutputTokens } from "./helpers/tokens"
 import { PREVIEW_MAX_LEN } from "./helpers/format"
 import { resolveCompactionEvents } from "./helpers/compaction"
@@ -139,28 +138,14 @@ export interface AnalysisData {
 // plugin has never fired for this session (e.g. cold start, V2-only).
 export function loadSystemSnapshot(sessionID: string): SystemSnapshot | null {
   const file = `${homedir()}/.config/opencode/plugins/model-usage/system-tokens.json`
-  log("loadSystemSnapshot: checking file:", file)
   try {
-    const exists = existsSync(file)
-    log("loadSystemSnapshot: file exists:", exists)
-    if (!exists) return null
+    if (!existsSync(file)) return null
     const raw = readFileSync(file, "utf-8")
-    log("loadSystemSnapshot: raw length:", raw.length)
     const data = JSON.parse(raw) as Record<string, SystemSnapshot>
-    const keys = Object.keys(data)
-    log("loadSystemSnapshot: parsed, keys count:", keys.length, "sessionID:", sessionID)
-    if (keys.length <= 5) {
-      log("loadSystemSnapshot: all keys:", keys.join(", "))
-    }
     const entry = data[sessionID]
-    log("loadSystemSnapshot: entry for session:", entry ? JSON.stringify(entry).slice(0, 200) : "NOT FOUND")
-    if (entry && typeof entry.t === "number") {
-      log("loadSystemSnapshot: returning t =", entry.t, "fragments:", entry.fragments?.length ?? 0)
-      return entry
-    }
-    log("loadSystemSnapshot: entry.t not a number or missing, returning null")
-  } catch (err) {
-    log("loadSystemSnapshot: error:", String(err))
+    if (entry && typeof entry.t === "number") return entry
+  } catch {
+    /* ignore */
   }
   return null
 }
@@ -174,13 +159,9 @@ export function loadSystemSnapshot(sessionID: string): SystemSnapshot | null {
 export function loadFinalSystemOverride(sessionID: string): string | null {
   try {
     const entry = readSystemSnapshot(sessionID)
-    if (entry) {
-      log("loadFinalSystemOverride: FOUND override for", sessionID, "len =", entry.rawText.length)
-      return entry.rawText
-    }
-    log("loadFinalSystemOverride: no override for", sessionID)
-  } catch (err) {
-    log("loadFinalSystemOverride: error:", String(err))
+    if (entry) return entry.rawText
+  } catch {
+    /* ignore */
   }
   return null
 }
@@ -190,21 +171,14 @@ export function loadFinalSystemOverride(sessionID: string): string | null {
 // via the "tool.definition" hook to tool-defs.json.
 export function loadToolDefsSnapshot(sessionID: string): ToolDefSnapshot | null {
   const file = `${homedir()}/.config/opencode/plugins/model-usage/tool-defs.json`
-  log("loadToolDefsSnapshot: checking for session", sessionID)
   try {
-    if (!existsSync(file)) {
-      log("loadToolDefsSnapshot: tool-defs.json not found")
-      return null
-    }
+    if (!existsSync(file)) return null
     const raw = readFileSync(file, "utf-8")
     const data = JSON.parse(raw) as Record<string, ToolDefSnapshot>
-    log("loadToolDefsSnapshot: loaded", Object.keys(data).length, "sessions, checking for", sessionID)
     const entry = data[sessionID]
     if (entry && typeof entry.t === "number" && entry.fragments && entry.fragments.length > 0) {
-      log("loadToolDefsSnapshot: FOUND entry for", sessionID, "t =", entry.t, "fragments =", entry.fragments.length)
       return entry
     }
-    log("loadToolDefsSnapshot: no entry for session", sessionID, "(found", Object.keys(data).length, "other sessions)")
   } catch { /* ignore */ }
   return null
 }
@@ -219,23 +193,21 @@ export function loadBaselineTokens(sessionID: string): number | null {
   if (!existsSync(dbPath)) return null
   const baseline = loadBaseline(dbPath, sessionID)
   if (!baseline) return null
-  const t = estimateTokens(baseline)
-  log("loadBaselineTokens: hit, baseline chars =", baseline.length, "→ tokens", t)
-  return t
+  return estimateTokens(baseline)
 }
 
 // ── Main domain analysis ────────────────────────────────────────────────────
 // PURE function: takes immutable inputs, returns AnalysisData.
 // Does NOT set any SolidJS signals or access the TUI plugin API.
+// `_baselineTokens` is kept in the positional signature for the tiered SYSTEM
+// API (callers still resolve it); analysis itself no longer logs or uses it.
 export function analyzeSessionMessages(
   messages: readonly AnalyzeMessage[],
   currentSessionID: string,
   serverSnapshot: SystemSnapshot | null,
-  baselineTokens: number | null,
+  _baselineTokens: number | null,
   finalSystemOverride: string | null = null,
 ): AnalysisData {
-  log("=== analyze: loaded", messages.length, "messages for session", currentSessionID, "===")
-
   if (messages.length === 0) {
     return {
       categories: [],
@@ -296,19 +268,13 @@ export function analyzeSessionMessages(
   let reasoningTelemetry = 0
   const rawSystemText = finalSystemOverride ?? serverSnapshot?.rawText ?? ""
   const toolDefsSnapshot = loadToolDefsSnapshot(currentSessionID)
-  log("analyze: toolDefsSnapshot =", toolDefsSnapshot ? `t=${toolDefsSnapshot.t} frags=${toolDefsSnapshot.fragments.length}` : "null")
   const rawToolDefsText = toolDefsSnapshot?.rawText ?? ""
   const toolDefsFragments: SystemFragment[] = toolDefsSnapshot?.fragments ?? []
-
-  log("analyze: serverSnapshot =", serverSnapshot ? `t=${serverSnapshot.t} frags=${serverSnapshot.fragments?.length ?? 0}` : "null")
-  log("analyze: baselineTokens (Tier 1) =", baselineTokens)
 
   for (const msg of messages) {
     const info = msg.info
     if (info.role !== "assistant" && info.role !== "user") continue
     const parts = msg.parts ?? []
-    const msgId = msg.id ?? (info as { id?: string }).id
-    log("analyze: msg", msgId, "role:", info.role, "parts:", parts.length)
 
     // Check for compaction part (signals a compaction summary message)
     const hasCompaction = parts.some((p) => p.type === "compaction")
@@ -333,17 +299,7 @@ export function analyzeSessionMessages(
         // so they do not count toward message counts or overwrite valid raw prompt token statistics.
         const hasTelemetry = currentRawPrompt > 0 || (asstInfo.tokens?.output ?? 0) > 0 || (asstInfo.tokens?.reasoning ?? 0) > 0 || (asstInfo.cost ?? 0) > 0
 
-        const partCounts: Record<string, number> = {}
-        for (const p of parts) {
-          const t = p.type || "unknown"
-          partCounts[t] = (partCounts[t] || 0) + 1
-        }
-        const hasNonEmptyTextPart = parts.some((p) => p.type === "text" && typeof p.text === "string" && p.text.length > 0)
         const visibleOutputTokens = estimateVisibleOutputTokens(parts)
-
-        log(
-          `[ledger diagnostic] msgId: ${msgId} | providerID/modelID: ${providerID}/${modelID} | rawTokens: ${JSON.stringify(asstInfo.tokens ?? {})} | cost: ${asstInfo.cost ?? 0} | currentRawPrompt: ${currentRawPrompt} | hasTelemetry: ${hasTelemetry} | action: ${hasTelemetry ? "pushed" : "skipped"} | partsBreakdown: ${JSON.stringify(partCounts)} | hasNonEmptyTextPart: ${hasNonEmptyTextPart} | visibleOutputTokens: ${visibleOutputTokens}`,
-        )
 
         if (hasTelemetry) {
           modelUsageRecords.push({
@@ -373,13 +329,13 @@ export function analyzeSessionMessages(
     // ── User messages ───────────────────────────────────────────────────────
     if (info.role === "user") {
       // Skip compaction-summary synthetic messages
-      if (hasCompaction) { log("analyze: SKIP user msg", msgId, "- has compaction part"); continue }
+      if (hasCompaction) continue
 
       // Skip messages where ALL text parts are synthetic
       const textParts = parts.filter((p) => p.type === "text")
       const allSynthetic = textParts.length > 0
         && textParts.every((p) => p.synthetic === true)
-      if (allSynthetic) { log("analyze: SKIP user msg", msgId, "- all text parts are synthetic"); continue }
+      if (allSynthetic) continue
 
       // Extract text from non-synthetic text parts
       let text = ""
@@ -422,7 +378,6 @@ export function analyzeSessionMessages(
       if (text.trim().length === 0) continue
 
       userCounter++
-      log("analyze: COUNT user msg", msgId, "-", text.length, "chars ->", estimateTokens(text), "estimated tokens (User #" + userCounter + ")")
       const tokensCount = estimateTokens(text)
       userEntries.push({
         label: `User #${userCounter}`,
@@ -439,7 +394,7 @@ export function analyzeSessionMessages(
 
     // ── Assistant messages ──────────────────────────────────────────────────
     if (info.role === "assistant") {
-      if (hasCompaction) { log("analyze: SKIP assistant msg", msgId, "- has compaction part"); continue }
+      if (hasCompaction) continue
 
       // Snapshot ALL conversation tokens at the point of the first
       // assistant message with non-zero tokens.input. We skip
@@ -455,7 +410,6 @@ export function analyzeSessionMessages(
         const reasoningBefore = reasoningEntries.reduce((s, e) => s + e.tokens, 0)
         syntheticTokensBeforeFirstAssistant = syntheticEntries.reduce((s, e) => s + e.tokens, 0)
         conversationTokensBeforeFirstAssistant = userBefore + assistantBefore + toolBefore + reasoningBefore
-        log("analyze: first nonzero assistant", msgId, "conversationBefore =", conversationTokensBeforeFirstAssistant, "(user =", userBefore, "assistant =", assistantBefore, "tool =", toolBefore, "reasoning =", reasoningBefore, ") input =", info.tokens?.input ?? 0, "cache.read =", info.tokens?.cache?.read ?? 0, "cache.write =", info.tokens?.cache?.write ?? 0)
       }
 
       // Accumulate reasoning telemetry (provider-reported, exact).
@@ -469,7 +423,6 @@ export function analyzeSessionMessages(
       const visibleTokens = estimateVisibleOutputTokens(parts)
       if (visibleTokens > 0) {
         assistantCounter++
-        log("analyze: COUNT assistant msg", msgId, "-", visibleTokens, "visible tokens (Assistant #" + assistantCounter + ")")
         assistantEntries.push({
           label: `Assistant #${assistantCounter}`,
           tokens: visibleTokens,
@@ -547,9 +500,6 @@ export function analyzeSessionMessages(
         }
       }
     }
-    if (toolMap.size > 0) {
-      log("analyze: msg", msgId, "tool output total:", Array.from(toolMap.values()).reduce((a, b) => a + b, 0), "estimated tokens across", toolMap.size, "tools")
-    }
 
     // ── Reasoning parts ─────────────────────────────────────────────────────
     for (const part of parts) {
@@ -557,7 +507,6 @@ export function analyzeSessionMessages(
         const text = part.text ?? ""
         if (text.trim().length > 0) {
           reasoningCounter++
-          log("analyze: COUNT reasoning msg", msgId, "-", text.length, "chars ->", estimateTokens(text), "estimated tokens (Reasoning #" + reasoningCounter + ")")
           reasoningEntries.push({
             label: `Reasoning #${reasoningCounter}`,
             tokens: estimateTokens(text),
@@ -579,7 +528,6 @@ export function analyzeSessionMessages(
   if (resolvedCompactionEvents.length > 0) {
     sessionWasCompacted = true
     compactionSummary = resolvedCompactionSummary
-    log("analyze: compaction summary:", JSON.stringify(resolvedCompactionSummary))
   }
 
   // ── Build categories ──────────────────────────────────────────────────────
@@ -614,26 +562,20 @@ export function analyzeSessionMessages(
     const raw = rawPromptTokens(info?.tokens ?? {})
     const conversationBefore = conversationTokensBeforeFirstAssistant ?? 0
     tier2SystemWithTools = Math.max(0, raw - conversationBefore)
-    log("analyze: SYSTEM Tier 2 computed: raw =", raw, "conversationBefore =", conversationBefore, "→ tier2SystemWithTools =", tier2SystemWithTools)
   }
 
   // Cross-validate: server snapshot is the most accurate for system-only
   if (serverTotal !== null) {
     systemTokens = serverTotal
     systemSource = "server"
-    log("analyze: SYSTEM using server snapshot =", systemTokens)
     // Compute tool defs residual: telemetry total minus everything we account for
     if (tier2SystemWithTools !== null && tier2SystemWithTools > systemTokens) {
       const synthBefore = syntheticTokensBeforeFirstAssistant ?? 0
       toolDefsTokens = Math.max(0, tier2SystemWithTools - systemTokens - synthBefore)
-      log("analyze: TOOL DEFS residual:", toolDefsTokens, "(tier2 =", tier2SystemWithTools, "system =", systemTokens, "synth =", synthBefore, ")")
     }
   } else if (tier2SystemWithTools !== null) {
     systemTokens = tier2SystemWithTools
     systemSource = "telemetry (est.)"
-    log("analyze: SYSTEM no server snapshot, using telemetry (est.) =", systemTokens, "(includes tool defs)")
-  } else {
-    log("analyze: SYSTEM no tier available (0)")
   }
 
   // Build SYSTEM entries. When we have a Tier 1/2 total AND server
@@ -702,8 +644,6 @@ export function analyzeSessionMessages(
     })
   }
 
-  log("analyze: systemTokens final =", systemTokens, "source =", systemSource, "entries =", systemEntries.length)
-
   if (userEntries.length > 0) {
     cats.push({
       name: "USER",
@@ -750,12 +690,6 @@ export function analyzeSessionMessages(
   // Sort categories by totalTokens descending
   cats.sort((a, b) => b.totalTokens - a.totalTokens)
   const totalEstimated = cats.reduce((s, c) => s + c.totalTokens, 0)
-  log("=== analyze: category summary ===")
-  log("  telemetry: reasoning =", reasoningTelemetry)
-  for (const cat of cats) {
-    log("  ", cat.name, ":", cat.entries.length, "entries,", cat.totalTokens, "estimated tokens")
-  }
-  log("  TOTAL estimated:", cats.reduce((s, c) => s + c.totalTokens, 0))
 
   // ── Top contributors (all entries, sorted, top 10) ────────────────────────
   const allEntries = cats.flatMap((c) => c.entries)
@@ -766,17 +700,6 @@ export function analyzeSessionMessages(
 
   // ── Aggregate model stats ─────────────────────────────────────────
   const stats = aggregateModelStats(modelUsageRecords)
-  log("analyze: final aggregated model stats: " + JSON.stringify(stats.map(s => ({
-    "providerID/modelID": `${s.providerID}/${s.modelID}`,
-    msgCount: s.msgCount,
-    inputTokens: s.inputTokens,
-    outputTokens: s.outputTokens,
-    cacheRead: s.cacheRead,
-    cacheWrite: s.cacheWrite,
-    cost: s.cost,
-    visibleOutputTokens: s.visibleOutputTokens,
-    lastCallRawPromptTokens: s.lastCallRawPromptTokens,
-  }))))
 
   // ── Compute sequential model switches ──
   const switchesCount = countModelSwitches(messages)

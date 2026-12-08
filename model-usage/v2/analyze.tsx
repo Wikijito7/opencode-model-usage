@@ -39,7 +39,8 @@ import { CopiedFlash } from "../wlib/src/ui/copied-flash"
 import { buildAnalyzeExport, buildAnalyzeExportData, ANALYZE_EXPORT_FORMATS } from "../helpers/export/analyze"
 import { PLUGIN_NAME, PLUGIN_VERSION } from "../version"
 import { toLegacyMessages } from "./message-adapter"
-import { loadFamilyUsage, modelStatsFromBreakdown } from "./family-data"
+import * as familyData from "./family-data"
+import type { FamilyUsageSnapshot } from "./family-data"
 import type { FamilyTotals } from "../db"
 
 /**
@@ -192,9 +193,16 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
   let pollInterval: ReturnType<typeof setInterval> | null = null
   let cleanupKeyLayer: (() => void) | null = null
   let copiedTimeout: ReturnType<typeof setTimeout> | null = null
+  let disposed = false
+  let startTimer: ReturnType<typeof setTimeout> | null = null
   // Per-dialog analysis cache. `null` means "never analyzed"; an unchanged
   // fingerprint on the 60s poll reuses the previous result wholesale.
   let lastSignature: string | null = null
+  // Family aggregates are session-scoped (not message-list scoped), so their
+  // in-flight results are ordered by this counter instead of the analysis
+  // generation: a newer request (reload, reopened dialog) wins, an old one is
+  // dropped.
+  let familyRequestSeq = 0
   // The server debounces its snapshot writes, so a message can be projected
   // before `system-tokens.json`/`tool-defs.json` land. One settle pass after a
   // change picks those up without re-reading on every poll.
@@ -286,6 +294,35 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
   ]
 
   // ── Data loader ───────────────────────────────────────────────────
+  /**
+   * Patch in the authoritative DB family aggregates.
+   *
+   * Runs off the paint path: the worker (or, when disabled, the cached shared
+   * handle) answers after the in-memory analysis is already visible, then
+   * upgrades the model stats, session cost and token accounting. A newer
+   * request or a closed dialog discards the result.
+   */
+  function applyFamilyUsage(sessionID: string, seq: number): void {
+    const apply = (family: FamilyUsageSnapshot | null): void => {
+      if (disposed || seq !== familyRequestSeq) return
+      if (family) {
+        if (family.breakdown.length > 0) {
+          setModelStats(familyData.modelStatsFromBreakdown(family.breakdown))
+        }
+        setSessionCost(family.totals.cost)
+      }
+      setFamilyTotals(family?.totals ?? null)
+    }
+
+    const request = (familyData as { requestFamilyUsage?: (id: string) => Promise<FamilyUsageSnapshot | null> })
+      .requestFamilyUsage
+    if (typeof request === "function") {
+      request(sessionID).then(apply, () => apply(null))
+      return
+    }
+    apply(familyData.loadFamilyUsage(sessionID))
+  }
+
   function loadAnalysis(force = false, settle = !force) {
     const gen = loadGuard.invalidate()
     try {
@@ -313,6 +350,8 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
 
       if (messages.length === 0) {
         lastSignature = signature
+        // Cancel any family request from a previous visit of this dialog.
+        familyRequestSeq++
         setFamilyTotals(null)
         setLoading(false)
         return
@@ -324,18 +363,6 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
 
       const data = analyzeSessionMessages(messages, sessionID, serverSnapshot, baselineTokens, finalSystemOverride)
       lastSignature = signature
-
-      // Authoritative family aggregates (DB) are the base for model stats and
-      // session cost; the in-memory analysis above remains the fallback when
-      // the database is unavailable or the session is absent there.
-      const family = loadFamilyUsage(sessionID)
-      if (family) {
-        if (family.breakdown.length > 0) {
-          data.modelStats = modelStatsFromBreakdown(family.breakdown)
-        }
-        data.sessionCost = family.totals.cost
-      }
-      setFamilyTotals(family?.totals ?? null)
 
       setRawSystemText(data.rawSystemText)
       setRawToolDefsText(data.rawToolDefsText)
@@ -350,6 +377,13 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
       setHotspotResults(data.hotspotResults)
       setToolDefsTokens(data.toolDefsTokens)
       setSyntheticTokens(data.syntheticTokens)
+
+      // Authoritative family aggregates (DB) upgrade model stats and session
+      // cost after the in-memory analysis is committed. They are requested
+      // through the worker and land asynchronously, so this paint is never
+      // blocked on a SQLite scan; what is set above stays visible until (or
+      // unless) they arrive.
+      applyFamilyUsage(sessionID, ++familyRequestSeq)
 
       setLoading(false)
       setTimeout(() => scroll.checkOverflow(), 50)
@@ -523,7 +557,13 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
         ],
       })
 
-      loadAnalysis()
+      // Defer the first analysis one tick so the dialog (title, tabs, loading
+      // state) paints before any message/file/SQLite work runs.
+      startTimer = setTimeout(() => {
+        startTimer = null
+        if (disposed) return
+        loadAnalysis()
+      }, 0)
 
       pollInterval = setInterval(() => {
         backgroundReload()
@@ -531,6 +571,12 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
     })
 
     onCleanup(() => {
+      disposed = true
+      familyRequestSeq++
+      if (startTimer) {
+        clearTimeout(startTimer)
+        startTimer = null
+      }
       if (cleanupKeyLayer) {
         try { cleanupKeyLayer() } catch { /* ignore */ }
         cleanupKeyLayer = null

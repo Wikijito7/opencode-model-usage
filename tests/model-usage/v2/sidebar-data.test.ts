@@ -8,10 +8,19 @@ import {
   afterEach,
   spyOn,
 } from "bun:test"
-import { join } from "node:path"
+import { join, dirname } from "node:path"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { createSignal, fakeSolid } from "./support/fake-solid"
 import type { FamilyModelUsage, FamilyTotals } from "@model-usage/db"
 import type { SidebarTotals } from "@model-usage/v2/sidebar-domain"
+import { ACCOUNTING_VERSION } from "@model-usage/usage-domain"
+import {
+  SIDEBAR_CACHE_VERSION,
+  disableSidebarCache,
+  enableSidebarCache,
+  flushSidebarCache,
+} from "@model-usage/v2/sidebar-cache"
 
 /**
  * Behaviour tests for the DB-backed sidebar wrapper.
@@ -60,9 +69,61 @@ const familyState = {
   calls: [] as string[],
   /** Optional hook run inside the loader (used for reentrancy late-guard). */
   onLoad: null as ((sessionID: string) => void) | null,
+  /** Session ids sent through `requestFamilyUsage` (async transport tests). */
+  requests: [] as string[],
+  /** In-flight async transports, resolved manually by a test. */
+  pending: [] as Array<{ sessionID: string; resolve: (snapshot: Snapshot | null) => void }>,
+  /**
+   * When false the mocked transport settles synchronously (a thenable), so the
+   * wrapper's deferred callback still paints within the timer tick exactly like
+   * the old synchronous contract. When true it stays pending until resolved.
+   */
+  asyncMode: false,
 }
 
 let sidebarProps: Record<string, unknown> | null = null
+
+const build = (sessionID: string): Snapshot | null => {
+  familyState.calls.push(sessionID)
+  familyState.onLoad?.(sessionID)
+  if (Object.prototype.hasOwnProperty.call(familyState.snapshots, sessionID)) {
+    return familyState.snapshots[sessionID]
+  }
+  return familyState.snapshot
+}
+
+/**
+ * Family-data boundary mock.
+ *
+ * `requestFamilyUsage` is always exposed (the module namespace is frozen once
+ * imported, so a per-test presence toggle is impossible). Instead the transport
+ * itself switches behaviour: disabled → a synchronously-settling thenable that
+ * reproduces the old sync contract; enabled → a pending promise the test owns.
+ */
+function installFamilyMock(): void {
+  mock.module(join(root, "v2", "family-data.ts"), () => ({
+    loadFamilyUsage: build,
+    loadFamilyUsageShared: build,
+    closeSharedFamilyDatabases: () => {},
+    modelStatsFromBreakdown: () => [],
+    requestFamilyUsage: (sessionID: string) => {
+      if (!familyState.asyncMode) {
+        const snapshot = build(sessionID)
+        // Thenable, not a Promise: both callbacks run before `then` returns so
+        // paint-path assertions need no microtask flush.
+        return {
+          then: (onFulfilled: (value: Snapshot | null) => void) => {
+            onFulfilled(snapshot)
+          },
+        } as unknown as Promise<Snapshot | null>
+      }
+      return new Promise<Snapshot | null>((resolve) => {
+        familyState.requests.push(sessionID)
+        familyState.pending.push({ sessionID, resolve })
+      })
+    },
+  }))
+}
 
 beforeAll(() => {
   mock.module("solid-js", () => fakeSolid)
@@ -77,23 +138,7 @@ beforeAll(() => {
   // The whole module is virtualized, but it must keep the complete public
   // surface: bun shares the module registry across test files, so
   // `analyze.tsx` (which imports `loadFamilyUsage`) resolves to this mock too.
-  const load = (sessionID: string) => {
-    familyState.calls.push(sessionID)
-    familyState.onLoad?.(sessionID)
-    if (Object.prototype.hasOwnProperty.call(familyState.snapshots, sessionID)) {
-      return familyState.snapshots[sessionID]
-    }
-    return familyState.snapshot
-  }
-
-  mock.module(join(root, "v2", "family-data.ts"), () => ({
-    loadFamilyUsage: load,
-    loadFamilyUsageShared: load,
-    // New export the wrapper must not open handles through at paint time, but
-    // the mocked boundary must still expose the module's public surface.
-    closeSharedFamilyDatabases: () => {},
-    modelStatsFromBreakdown: () => [],
-  }))
+  installFamilyMock()
 })
 
 let instance = 0
@@ -218,6 +263,9 @@ beforeEach(() => {
   familyState.snapshots = {}
   familyState.calls = []
   familyState.onLoad = null
+  familyState.requests = []
+  familyState.pending = []
+  familyState.asyncMode = false
   sidebarProps = null
   timers = []
   now = 1_700_000_000_000
@@ -458,6 +506,33 @@ describe("FamilyUsageSidebar stale-while-revalidate", () => {
     expect(timers).toHaveLength(1)
   })
 
+  it("keeps the synchronous contract when the transport settles immediately", () => {
+    // With the worker disabled/unavailable the transport resolves in the same
+    // tick, so the wrapper paints exactly like the old synchronous path.
+    const Component = loadSidebarData()
+    familyState.snapshot = snapshot({ tokensOutput: 777 })
+    const h = makeHarness({ sessionID: "root" })
+
+    const props = render(Component, h)
+    fire(timers[0])
+
+    expect(familyState.calls).toEqual(["root"])
+    expect((readInjected(props) as SidebarTotals).outputTokens).toBe(777)
+  })
+
+  it("hands the sidebar one pricing index for both DB and in-memory totals", () => {
+    const Component = loadSidebarData()
+    const h = makeHarness({ sessionID: "root" })
+
+    render(Component, h)
+
+    const pricing = sidebarProps?.pricingLookup
+    expect(typeof pricing).toBe("function")
+    const lookup = (pricing as () => { exact?: unknown; byModel?: unknown })()
+    expect(lookup.exact).toBeDefined()
+    expect(lookup.byModel).toBeDefined()
+  })
+
   it("keeps billed input separate from the cached read for a cache-heavy family", () => {
     const Component = loadSidebarData()
     familyState.snapshot = {
@@ -497,5 +572,293 @@ describe("FamilyUsageSidebar stale-while-revalidate", () => {
     expect(injected.peakInputTokens).toBe(191_000_000)
     expect(injected.nonCachedInput).not.toBe(injected.peakInputTokens)
     expect(injected.inputCost + injected.outputCost).toBeCloseTo(20, 10)
+  })
+})
+
+// ─── Off-thread transport (requestFamilyUsage) ──────────────────────────────
+//
+// Kept last so each test can swap in the async boundary (last registration
+// wins) and restore the sync-only mock afterwards for any later file order.
+
+describe("FamilyUsageSidebar off-thread transport", () => {
+  beforeEach(() => {
+    familyState.asyncMode = true
+  })
+
+  afterEach(() => {
+    familyState.asyncMode = false
+  })
+
+  async function flushMicrotasks() {
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+
+  it("paints the async result without touching the synchronous loader", async () => {
+    const Component = loadSidebarData()
+    const h = makeHarness({ sessionID: "root" })
+
+    const props = render(Component, h)
+    expect(timers).toHaveLength(1)
+    expect(timers[0].ms).toBe(DB_REFRESH_DEFER_MS)
+
+    now += DB_REFRESH_DEFER_MS
+    fire(timers[0])
+
+    // Worker round-trip in flight: nothing painted and no sync read yet.
+    expect(familyState.calls).toHaveLength(0)
+    expect(familyState.requests).toEqual(["root"])
+    expect(familyState.pending).toHaveLength(1)
+    expect(readInjected(props)).toBeNull()
+
+    familyState.pending[0].resolve(snapshot({ tokensOutput: 456 }))
+    await flushMicrotasks()
+
+    expect(familyState.calls).toHaveLength(0)
+    expect((readInjected(props) as SidebarTotals).outputTokens).toBe(456)
+  })
+
+  it("discards an older in-flight result when a newer refresh starts", async () => {
+    const Component = loadSidebarData()
+    const h = makeHarness({ sessionID: "root", messages: { root: [] } })
+
+    const props = render(Component, h)
+    fire(timers[0])
+    expect(familyState.pending).toHaveLength(1)
+
+    // A streamed message arms a second refresh while the first is in flight.
+    h.setMessages({ root: [{ id: "m1" }] })
+    expect(timers).toHaveLength(2)
+    fire(timers[1])
+    expect(familyState.pending).toHaveLength(2)
+
+    // The older response must neither paint nor seed the cache.
+    familyState.pending[0].resolve(snapshot({ tokensOutput: 111 }))
+    await flushMicrotasks()
+    expect(readInjected(props)).toBeNull()
+
+    familyState.pending[1].resolve(snapshot({ tokensOutput: 222 }))
+    await flushMicrotasks()
+    expect((readInjected(props) as SidebarTotals).outputTokens).toBe(222)
+  })
+
+  it("paints and caches a null snapshot without a synchronous fallback", async () => {
+    const Component = loadSidebarData()
+    const h = makeHarness({ sessionID: "root" })
+
+    const first = render(Component, h)
+    fire(timers[0])
+    familyState.pending[0].resolve(null)
+    await flushMicrotasks()
+
+    expect(familyState.calls).toHaveLength(0)
+    expect(readInjected(first)).toBeNull()
+
+    // Cached null is a fresh result inside the TTL: remounting neither
+    // refreshes nor falls back.
+    fakeSolid.flushCleanups()
+    now += 1_000
+    const second = render(Component, h)
+
+    expect(readInjected(second)).toBeNull()
+    expect(familyState.requests).toHaveLength(1)
+    expect(familyState.calls).toHaveLength(0)
+    expect(timers).toHaveLength(1)
+  })
+})
+
+// ─── Disk tier (L2) ─────────────────────────────────────────────────────────
+//
+// The module-level L1 map dies with the process; `.sidebar-cache.json` survives
+// a restart. These tests write that file directly (through the real
+// `sidebar-cache` module pointed at a throwaway profile) and assert the effect
+// resolves L1 → L2 → null, reuses `savedAt` as the TTL stamp, promotes a disk
+// hit into L1, and writes refreshed snapshots back — without ever persisting a
+// null result over the last known-good entry.
+
+describe("FamilyUsageSidebar disk cache (L2)", () => {
+  let dir: string
+  let cacheFile: string
+
+  interface DiskEntry {
+    snapshot: Snapshot
+    fingerprint: string
+    savedAt: number
+  }
+
+  beforeEach(() => {
+    disableSidebarCache()
+    dir = mkdtempSync(join(tmpdir(), "mu-sidebar-l2-"))
+    cacheFile = join(dir, "profile", ".sidebar-cache.json")
+    enableSidebarCache({ filePath: cacheFile })
+  })
+
+  afterEach(() => {
+    disableSidebarCache()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  function writeDiskEntry(root: string, value: DiskEntry): void {
+    mkdirSync(dirname(cacheFile), { recursive: true })
+    writeFileSync(
+      cacheFile,
+      JSON.stringify({
+        version: SIDEBAR_CACHE_VERSION,
+        entries: { [root]: { ...value, accountingVersion: ACCOUNTING_VERSION } },
+      }),
+    )
+  }
+
+  function readDiskEntry(root: string): Record<string, unknown> | null {
+    const document = JSON.parse(readFileSync(cacheFile, "utf-8")) as {
+      entries: Record<string, Record<string, unknown>>
+    }
+    return document.entries[root] ?? null
+  }
+
+  function writeCorruptCache(): void {
+    mkdirSync(dirname(cacheFile), { recursive: true })
+    writeFileSync(cacheFile, "{ not json")
+  }
+
+  it("cold start paints the disk snapshot instead of null", () => {
+    const Component = loadSidebarData()
+    writeDiskEntry("root", { snapshot: snapshot({ tokensOutput: 111 }), fingerprint: "0", savedAt: now })
+    // Different authoritative totals: the paint must come from disk, not SQLite.
+    familyState.snapshot = snapshot({ tokensOutput: 999 })
+    const h = makeHarness({ sessionID: "root" })
+
+    const props = render(Component, h)
+
+    expect((readInjected(props) as SidebarTotals).outputTokens).toBe(111)
+    expect(familyState.calls).toHaveLength(0)
+    // A fresh disk entry reuses the same 30 s TTL as an L1 hit.
+    expect(timers).toHaveLength(0)
+  })
+
+  it("treats a disk entry inside the TTL as fresh and skips the refresh", () => {
+    const Component = loadSidebarData()
+    writeDiskEntry("root", {
+      snapshot: snapshot({ tokensOutput: 111 }),
+      fingerprint: "0",
+      savedAt: now - (DB_REFRESH_TTL_MS - 1_000),
+    })
+    const h = makeHarness({ sessionID: "root" })
+
+    const props = render(Component, h)
+
+    expect((readInjected(props) as SidebarTotals).outputTokens).toBe(111)
+    expect(timers).toHaveLength(0)
+    expect(familyState.calls).toHaveLength(0)
+  })
+
+  it("paints a stale disk snapshot immediately, then refreshes and rewrites disk", () => {
+    const Component = loadSidebarData()
+    const staleAt = now - DB_REFRESH_TTL_MS - 1
+    writeDiskEntry("root", { snapshot: snapshot({ tokensOutput: 111 }), fingerprint: "0", savedAt: staleAt })
+    familyState.snapshot = snapshot({ tokensOutput: 222 })
+    const h = makeHarness({ sessionID: "root" })
+
+    const props = render(Component, h)
+
+    // Stale-while-revalidate: disk value paints before the debounce fires.
+    expect((readInjected(props) as SidebarTotals).outputTokens).toBe(111)
+    expect(timers).toHaveLength(1)
+    expect(timers[0].ms).toBe(DB_REFRESH_DEFER_MS)
+
+    fire(timers[0])
+
+    expect(familyState.calls).toEqual(["root"])
+    expect((readInjected(props) as SidebarTotals).outputTokens).toBe(222)
+
+    flushSidebarCache()
+    const entry = readDiskEntry("root")!
+    expect((entry.snapshot as Snapshot).totals.tokensOutput).toBe(222)
+    expect(entry.fingerprint).toBe("0")
+    expect(entry.savedAt).toBe(now)
+    expect(entry.accountingVersion).toBe(ACCOUNTING_VERSION)
+  })
+
+  it("refreshes when the disk fingerprint no longer matches the family", () => {
+    const Component = loadSidebarData()
+    writeDiskEntry("root", {
+      snapshot: snapshot({ tokensOutput: 111 }),
+      fingerprint: "999",
+      savedAt: now,
+    })
+    familyState.snapshot = snapshot({ tokensOutput: 222 })
+    const h = makeHarness({ sessionID: "root" })
+
+    const props = render(Component, h)
+
+    // The stale split still paints, but the mismatch forces a refresh.
+    expect((readInjected(props) as SidebarTotals).outputTokens).toBe(111)
+    expect(timers).toHaveLength(1)
+
+    fire(timers[0])
+    expect(familyState.calls).toEqual(["root"])
+    expect((readInjected(props) as SidebarTotals).outputTokens).toBe(222)
+  })
+
+  it("promotes a disk hit into L1 so remounts do not reread the file", () => {
+    const Component = loadSidebarData()
+    writeDiskEntry("root", {
+      snapshot: snapshot({ tokensOutput: 111 }),
+      fingerprint: "0",
+      savedAt: now,
+    })
+    const h = makeHarness({ sessionID: "root" })
+
+    const first = render(Component, h)
+    expect((readInjected(first) as SidebarTotals).outputTokens).toBe(111)
+
+    fakeSolid.flushCleanups()
+    // Corrupt the file: only an L1 hit can still paint the snapshot.
+    writeCorruptCache()
+
+    const second = render(Component, h)
+    expect((readInjected(second) as SidebarTotals).outputTokens).toBe(111)
+    expect(familyState.calls).toHaveLength(0)
+    expect(timers).toHaveLength(0)
+  })
+
+  it("keeps the last known-good disk snapshot when a refresh returns null", () => {
+    const Component = loadSidebarData()
+    const staleAt = now - DB_REFRESH_TTL_MS - 1
+    writeDiskEntry("root", { snapshot: snapshot({ tokensOutput: 111 }), fingerprint: "0", savedAt: staleAt })
+    familyState.snapshot = null
+    const h = makeHarness({ sessionID: "root" })
+
+    const props = render(Component, h)
+    expect((readInjected(props) as SidebarTotals).outputTokens).toBe(111)
+    expect(timers).toHaveLength(1)
+
+    fire(timers[0])
+    expect(readInjected(props)).toBeNull()
+
+    flushSidebarCache()
+    const entry = readDiskEntry("root")!
+    expect((entry.snapshot as Snapshot).totals.tokensOutput).toBe(111)
+    expect(entry.fingerprint).toBe("0")
+    expect(entry.savedAt).toBe(staleAt)
+  })
+
+  it("falls back to null and refreshes when the cache file is corrupt", () => {
+    const Component = loadSidebarData()
+    writeCorruptCache()
+    familyState.snapshot = snapshot({ tokensOutput: 333 })
+    const h = makeHarness({ sessionID: "root" })
+
+    const props = render(Component, h)
+
+    expect(readInjected(props)).toBeNull()
+    expect(timers).toHaveLength(1)
+
+    fire(timers[0])
+    expect((readInjected(props) as SidebarTotals).outputTokens).toBe(333)
+
+    flushSidebarCache()
+    expect((readDiskEntry("root")!.snapshot as Snapshot).totals.tokensOutput).toBe(333)
   })
 })

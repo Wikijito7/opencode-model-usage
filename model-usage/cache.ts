@@ -55,6 +55,11 @@ let usageCache: UsageCache = { version: CACHE_VERSION, months: {}, earliestTs: n
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 const SAVE_DEBOUNCE_MS = 2000
 
+// The disk cache is loaded on first access, not at module import: importing
+// this module happens while the TUI builds its command table, and a synchronous
+// JSON parse of the whole cache belongs after the first frame.
+let cacheLoaded = false
+
 // ─── Private helpers ─────────────────────────────────────────────────────────
 
 function ensureCacheDir() {
@@ -92,6 +97,13 @@ function saveDiskCache() {
   try {
     writeFileSync(CACHE_FILE, JSON.stringify(usageCache, null, 2))
   } catch { /* ignore */ }
+}
+
+/** Load the on-disk cache once, on first use rather than at import time. */
+function ensureCacheLoaded(): void {
+  if (cacheLoaded) return
+  cacheLoaded = true
+  loadDiskCache()
 }
 
 // ─── Public functions ────────────────────────────────────────────────────────
@@ -229,10 +241,12 @@ export function migrateV5Cache(data: any): UsageCache {
 }
 
 export function getMonthCache(startMs: number): CachePeriod | undefined {
+  ensureCacheLoaded()
   return usageCache.months[String(startMs)]
 }
 
 export function getCachedMonths(): Record<string, CachePeriod> {
+  ensureCacheLoaded()
   return { ...usageCache.months }
 }
 
@@ -266,6 +280,7 @@ function periodTokenTotal(period: CachePeriod): number {
 }
 
 export function updateMonthCache(period: CachePeriod) {
+  ensureCacheLoaded()
   const key = String(period.startMs)
 
   const prevMonthStartMs = getPrevMonthStartMs(period.startMs)
@@ -310,6 +325,7 @@ export function updateMonthCache(period: CachePeriod) {
 }
 
 export function scheduleDiskSave() {
+  ensureCacheLoaded()
   if (saveTimer !== null) return
   saveTimer = setTimeout(() => {
     saveTimer = null
@@ -318,6 +334,8 @@ export function scheduleDiskSave() {
 }
 
 export function flushDiskSave() {
+  // Never write an unloaded (empty) cache over the real file.
+  if (!cacheLoaded) return
   if (saveTimer !== null) {
     clearTimeout(saveTimer)
     saveTimer = null
@@ -326,15 +344,18 @@ export function flushDiskSave() {
 }
 
 export function getCachedEarliestTs(): number | null {
+  ensureCacheLoaded()
   return usageCache.earliestTs ?? null
 }
 
 export function setCachedEarliestTs(ts: number | null) {
+  ensureCacheLoaded()
   if (usageCache.earliestTs === ts) return
   usageCache.earliestTs = ts
   scheduleDiskSave()
 }
 
 // ─── Module init ─────────────────────────────────────────────────────────────
-
-loadDiskCache()
+//
+// Intentionally no disk read here: `ensureCacheLoaded()` runs on first access
+// so importing this module never blocks the first paint.
