@@ -3,28 +3,11 @@ import { Database } from "bun:sqlite"
 import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { Worker } from "node:worker_threads"
-
-/**
- * Boundary tests for the family aggregate worker's message loop.
- *
- * The worker module is only the thread boundary: it maps `warm` / `seed` /
- * `family` messages to the shared loaders and posts a reply. It is exercised
- * over a **real worker thread** (no `node:worker_threads` mock) because module
- * mocks are process-global in `bun test` and another suite already virtualizes
- * that module. The host and aggregate databases are real temp files, so the
- * seed path must genuinely write the cache.
- *
- * Timing contracts under test:
- *
- *   - a `seed` is deferred one turn, so a `warm`/`family` request queued by the
- *     same setup tick is answered first (the TUI is never blocked by the seed);
- *   - every handler replies even on failure (`ok: false`), never throwing out of
- *     the message listener.
- */
+import { Worker } from "node:worker_threads"
+import { readCachedUsageView } from "@model-usage/v2/usage-view-cache"
 
 const modelUsageRoot = join(import.meta.dir, "..", "..", "..", "model-usage")
-const workerEntry = join(modelUsageRoot, "v2", "family-worker.ts")
+const workerEntry = join(modelUsageRoot, "v2", "session-analysis-worker.ts")
 
 // ─── Host database fixture ──────────────────────────────────────────────────
 
@@ -49,6 +32,7 @@ function createHostDatabase(path: string): void {
         tokens_cache_write INTEGER
       );
       CREATE TABLE message (
+        id           TEXT PRIMARY KEY,
         time_created INTEGER,
         session_id   TEXT,
         data         TEXT
@@ -92,13 +76,14 @@ function createHostDatabase(path: string): void {
     )
 
     const message = db.query(
-      "INSERT INTO message (time_created, session_id, data) VALUES (?, ?, ?)",
+      "INSERT INTO message (id, time_created, session_id, data) VALUES (?, ?, ?, ?)",
     )
     for (const [sessionID, cost, input, output, reasoning, cacheRead, cacheWrite] of [
       ["root", 1, 90, 45, 9, 18, 4],
       ["child", 0.5, 40, 20, 4, 8, 2],
     ] as const) {
       message.run(
+        `msg_${sessionID}`,
         HOST_TIME,
         sessionID,
         JSON.stringify({
@@ -120,73 +105,32 @@ function createHostDatabase(path: string): void {
   }
 }
 
-interface FamilyTotalsRow {
-  root_id: string
-  sessions: number
-  cost: number
-  tokens_input: number
-  tokens_output: number
-}
-
-interface FamilyModelRow {
-  root_id: string
-  provider: string
-  model: string
-  messages: number
-}
-
-function readAggregate(path: string): { totals: FamilyTotalsRow[]; models: FamilyModelRow[] } {
-  const db = new Database(path, { readonly: true })
-  try {
-    return {
-      totals: db
-        .query(
-          "SELECT root_id, sessions, cost, tokens_input, tokens_output FROM family_totals",
-        )
-        .all() as FamilyTotalsRow[],
-      models: db
-        .query("SELECT root_id, provider, model, messages FROM family_models")
-        .all() as FamilyModelRow[],
-    }
-  } finally {
-    db.close()
-  }
-}
-
 // ─── Worker harness ─────────────────────────────────────────────────────────
 
 interface WorkerReply {
-  type: string
+  type?: string
   id?: number
-  ok: boolean
-  snapshot?: { totals: { sessionCount: number; cost: number }; breakdown: unknown[] } | null
+  result?: { revision?: string } | null
 }
 
 let dir: string
 let hostDbPath: string
-let aggregateDbPath: string
 let worker: Worker
 
-/**
- * Real `Worker`, bypassing the `node:worker_threads` module mock another suite
- * installs process-wide. `process.getBuiltinModule` reads the builtin directly.
- */
-const RealWorker = (
-  process as unknown as { getBuiltinModule(id: string): { Worker: typeof Worker } }
-).getBuiltinModule("worker_threads").Worker
-
 /** Await the next message, failing fast instead of hanging the suite. */
-function nextMessage(timeoutMs = 5_000): Promise<WorkerReply> {
+function nextMessage(timeoutMs = 5_000, accepts: (message: WorkerReply) => boolean = () => true): Promise<WorkerReply> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       worker.off("message", onMessage)
       reject(new Error("timed out waiting for a worker reply"))
     }, timeoutMs)
     function onMessage(message: WorkerReply): void {
+      if (!accepts(message)) return
+      worker.off("message", onMessage)
       clearTimeout(timer)
       resolve(message)
     }
-    worker.once("message", onMessage)
+    worker.on("message", onMessage)
   })
 }
 
@@ -195,10 +139,67 @@ function send(message: unknown): void {
 }
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "mu-family-worker-"))
+  dir = mkdtempSync(join(tmpdir(), "mu-usage-worker-"))
   hostDbPath = join(dir, "opencode.db")
-  aggregateDbPath = join(dir, "cache", "sidebar-aggregates.db")
-  worker = new RealWorker(workerEntry)
+  worker = new Worker(workerEntry, { env: { ...process.env, HOME: dir, XDG_CACHE_HOME: dir, OPENCODE_DB: hostDbPath } })
+})
+
+describe("usage ledger worker", () => {
+  it("builds a private ledger and answers a totals request across sessions", async () => {
+    await worker.terminate()
+    worker = new Worker(new URL("../../../model-usage/v2/usage-ledger-worker.ts", import.meta.url))
+    createHostDatabase(hostDbPath)
+    const ledgerPath = join(dir, "cache", "usage.db")
+    const ready = nextMessage(5_000, (reply) => reply.type === "ready" || reply.type === "unavailable")
+    send({ type: "open", hostPath: hostDbPath, ledgerPath })
+
+    expect(await ready).toEqual({ type: "ready" })
+    expect(existsSync(ledgerPath)).toBe(true)
+    send({ type: "totals", id: 8, sessionIDs: ["root", "child"] })
+    expect(await nextMessage()).toMatchObject({ type: "totals", id: 8, complete: true, totals: { messages: 2, cost: 1.5, input: 130 } })
+
+    send({ type: "family", id: 10, root: "root" })
+    expect(await nextMessage()).toMatchObject({ type: "family", id: 10, snapshot: {
+      totals: { cost: 1.5, sessionCount: 2, tokensInput: 140 }, attribution: { cost: 1.5, messages: 2, input: 130 },
+    } })
+
+    send({ type: "family", id: 12, root: "child", includeModels: true })
+    expect(await nextMessage()).toMatchObject({ type: "family", id: 12, snapshot: {
+      totals: { sessionID: "root", cost: 1.5, sessionCount: 2 },
+      sessionIDs: ["root", "child"],
+      models: [{ providerID: "anthropic", modelID: "claude", msgCount: 2, inputTokens: 130, cost: 1.5 }],
+    } })
+
+    const request = {
+      startMs: HOST_TIME, endMs: HOST_TIME + 1, previousStartMs: HOST_TIME - 1,
+      granularity: "day", referenceNow: HOST_TIME + 1, trendsMode: "follow", sessionSort: "tokens",
+    } as const
+    send({ type: "history", id: 11, request })
+    expect(await nextMessage()).toMatchObject({ type: "history", id: 11, result: {
+      kind: "ready", usage: { totalInput: 130, totalCost: 1.5 }, stats: { sessions: 1, messages: 2 },
+      previousTokens: null, sessions: [{ id: "root", tokens: 214 }],
+    } })
+
+    const host = new Database(hostDbPath)
+    try { host.run("UPDATE message SET data = json_set(data, '$.cost', 2) WHERE session_id = 'root'") }
+    finally { host.close() }
+    send({ type: "refresh", sessionID: "root" })
+    expect(await nextMessage()).toEqual({ type: "changed", sessionIDs: ["root"] })
+    expect(readCachedUsageView(ledgerPath, request)?.usage.totalCost).toBe(1.5)
+    send({ type: "totals", id: 9, sessionIDs: ["root", "child"] })
+    expect(await nextMessage()).toMatchObject({ type: "totals", id: 9, complete: true, totals: { messages: 2, cost: 2.5 } })
+  })
+
+  it("rejects using the host database as the ledger instead of writing to it", async () => {
+    await worker.terminate()
+    worker = new Worker(new URL("../../../model-usage/v2/usage-ledger-worker.ts", import.meta.url))
+    createHostDatabase(hostDbPath)
+    send({ type: "open", hostPath: hostDbPath, ledgerPath: hostDbPath })
+    expect(await nextMessage()).toEqual({ type: "unavailable" })
+    const db = new Database(hostDbPath, { readonly: true })
+    try { expect(db.query("SELECT name FROM sqlite_master WHERE name = 'usage_message'").get()).toBeNull() }
+    finally { db.close() }
+  })
 })
 
 afterEach(async () => {
@@ -210,114 +211,20 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-describe("family worker message loop", () => {
-  it("seeds the plugin-side aggregate cache and replies ok", async () => {
+describe("session analysis worker", () => {
+  it("returns the stored session analysis and a reusable content revision", async () => {
     createHostDatabase(hostDbPath)
+    send({ id: 8, sessionID: "root", dbPath: hostDbPath })
+    const first = await nextMessage()
+    expect(first).toMatchObject({ id: 8, result: { kind: "ready", messageCount: 1 } })
+    expect(first.result?.revision).toBeDefined()
 
-    send({ type: "seed", aggregateDbPath, dbPath: hostDbPath })
-    const reply = await nextMessage()
-
-    expect(reply).toEqual({ type: "seed", ok: true })
-    expect(existsSync(aggregateDbPath)).toBe(true)
-
-    // The whole family history landed in the cache: root + child.
-    const { totals, models } = readAggregate(aggregateDbPath)
-    const root = totals.find((row) => row.root_id === "root")
-    expect(root).toBeDefined()
-    expect(root!.sessions).toBe(2)
-    expect(root!.cost).toBeCloseTo(1.5, 6)
-    expect(root!.tokens_input).toBe(140)
-    expect(root!.tokens_output).toBe(70)
-
-    const claude = models.find((row) => row.root_id === "root")
-    expect(claude).toBeDefined()
-    expect(claude!.model).toBe("claude")
-    expect(claude!.messages).toBe(2)
+    send({ id: 9, sessionID: "root", dbPath: hostDbPath, revision: first.result?.revision })
+    expect(await nextMessage()).toEqual({ id: 9, result: { kind: "unchanged" } })
   })
-
-  it("defers the seed one turn so a queued warm is answered first", async () => {
-    createHostDatabase(hostDbPath)
-
-    // Same setup tick: seed posted, then warm.
-    send({ type: "seed", aggregateDbPath, dbPath: hostDbPath })
-    send({ type: "warm", dbPath: hostDbPath })
-
-    // Warm is handled synchronously; the deferred seed replies second.
-    expect(await nextMessage()).toEqual({ type: "warm", ok: true })
-    expect(await nextMessage()).toEqual({ type: "seed", ok: true })
-  })
-
-  it("reports ok:false when the host database is unavailable", async () => {
-    send({ type: "seed", aggregateDbPath, dbPath: join(dir, "missing.db") })
-
-    expect(await nextMessage()).toEqual({ type: "seed", ok: false })
-    if (existsSync(aggregateDbPath)) {
-      expect(readAggregate(aggregateDbPath).totals).toEqual([])
-    }
-  })
-
-  it("answers a family request with the snapshot from the host database", async () => {
-    createHostDatabase(hostDbPath)
-
-    send({ type: "family", id: 7, sessionID: "root", dbPath: hostDbPath })
-    const reply = await nextMessage()
-
-    expect(reply.type).toBe("family")
-    expect(reply.id).toBe(7)
-    expect(reply.ok).toBe(true)
-    expect(reply.snapshot).not.toBeNull()
-    expect(reply.snapshot!.totals.sessionCount).toBe(2)
-    expect(reply.snapshot!.totals.cost).toBeCloseTo(1.5, 6)
-    expect(reply.snapshot!.breakdown).toHaveLength(1)
-  })
-
-  it("answers an empty/unknown session with a null snapshot, still ok:true", async () => {
-    createHostDatabase(hostDbPath)
-
-    send({ type: "family", id: 1, sessionID: "", dbPath: hostDbPath })
-    send({ type: "family", id: 2, sessionID: "nope", dbPath: hostDbPath })
-
-    expect(await nextMessage()).toEqual({ type: "family", id: 1, ok: true, snapshot: null })
-    expect(await nextMessage()).toEqual({ type: "family", id: 2, ok: true, snapshot: null })
-  })
-
-  it("defaults a missing family id to 0 so the reply stays routable", async () => {
-    createHostDatabase(hostDbPath)
-
-    send({ type: "family", sessionID: "root", dbPath: hostDbPath })
-    const reply = await nextMessage()
-
-    expect(reply).toMatchObject({ type: "family", id: 0, ok: true })
-  })
-
-  it("ignores malformed messages and keeps serving", async () => {
-    createHostDatabase(hostDbPath)
-
-    send(null)
-    send("seed")
-    send(42)
-    send({})
-    send({ type: "unknown" })
-
-    // The malformed traffic must not kill the listener.
-    send({ type: "warm", dbPath: hostDbPath })
-    expect(await nextMessage()).toEqual({ type: "warm", ok: true })
-  })
-
-  it("replies ok:false for the warm handler when the database cannot be opened", async () => {
-    send({ type: "warm", dbPath: join(dir, "missing.db") })
-    expect(await nextMessage()).toEqual({ type: "warm", ok: false })
-  })
-
-  it("keeps the thread alive after a seed failure so family requests still answer", async () => {
-    createHostDatabase(hostDbPath)
-
-    send({ type: "seed", aggregateDbPath, dbPath: join(dir, "missing.db") })
-    expect(await nextMessage()).toEqual({ type: "seed", ok: false })
-
-    send({ type: "family", id: 3, sessionID: "root", dbPath: hostDbPath })
-    const reply = await nextMessage()
-    expect(reply).toMatchObject({ type: "family", id: 3, ok: true })
-    expect(reply.snapshot).not.toBeNull()
+  it("reports an unavailable host database without creating it", async () => {
+    send({ id: 1, sessionID: "root", dbPath: hostDbPath })
+    expect(await nextMessage()).toEqual({ id: 1, result: null })
+    expect(existsSync(hostDbPath)).toBe(false)
   })
 })

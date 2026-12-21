@@ -2,25 +2,20 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, spyOn
 import * as fs from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
-import * as backendModule from "@model-usage/v2/backend"
-import * as dbModule from "@model-usage/db"
-import type { FamilyModelUsage, FamilyTotals } from "@model-usage/db"
 
 /**
  * Behaviour tests for the plugin-scoped debug logger.
  *
  * The logger is deliberately quiet in production:
  *
- *   - `FORCE` is `false`, so `DEBUG` follows only `OPENCODE_COPILOT_DEBUG=true`;
- *     an unset/`"1"` env var enqueues nothing and writes nothing;
+ *   - `DEBUG` follows only `OPENCODE_COPILOT_DEBUG=true`; an unset/`"1"`
+ *     env var enqueues nothing and writes nothing;
  *   - the log file lives under `$XDG_CACHE_HOME/opencode/model-usage/logs`, not
  *     inside the watched plugins directory (a write there makes OpenCode
  *     re-reconcile the plugin);
  *   - lines are buffered per tick and flushed with ONE append, so a per-message
  *     loop cannot pay a synchronous write per line;
- *   - hot paths (analyze-domain formerly logged every message; family-data's
- *     timing helper) stay silent even when debug is on, because their FORCE
- *     flags are `false`.
+ *   - Analyze itself does not emit per-message diagnostics.
  *
  * `appendFileSync`/`mkdirSync` are spied on (and restored per test) rather than
  * replacing `node:fs`: module mocks leak across files in one bun process and
@@ -39,6 +34,8 @@ interface AppendCall {
 let appendCalls: AppendCall[] = []
 let mkdirCalls: string[] = []
 let fsSpies: Array<{ mockRestore: () => void }> = []
+let flushes: Array<() => void> = []
+let timeoutSpy: { mockRestore: () => void }
 
 function installFsSpies(): void {
   appendCalls = []
@@ -53,9 +50,9 @@ function installFsSpies(): void {
   ]
 }
 
-/** Let the logger's deferred `setTimeout(flush, 0)` run. */
-function nextTick(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 20))
+/** Deliver the zero-delay flush without a wall-clock timer. */
+function nextTick(): void {
+  for (const flush of flushes.splice(0)) flush()
 }
 
 let dir: string
@@ -64,11 +61,19 @@ beforeEach(() => {
   appendCalls = []
   mkdirCalls = []
   dir = fs.mkdtempSync(join(tmpdir(), "mu-debug-"))
+  flushes = []
+  const setTimeout = globalThis.setTimeout
+  timeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+    if (delay !== 0) return setTimeout(fn, delay, ...args)
+    flushes.push(() => fn(...args))
+    return { unref() {} }
+  }) as typeof globalThis.setTimeout)
 })
 
 afterEach(() => {
   for (const spy of fsSpies) spy.mockRestore()
   fsSpies = []
+  timeoutSpy.mockRestore()
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -97,7 +102,7 @@ describe("debug logger gating", () => {
     else process.env.XDG_CACHE_HOME = originalXdg
   })
 
-  it("keeps FORCE off: DEBUG is false when the env var is unset", async () => {
+  it("keeps DEBUG false when the env var is unset", async () => {
     const debug = loadDebug("off")
 
     expect(debug.DEBUG).toBe(false)
@@ -207,6 +212,39 @@ describe("debug buffered writes", () => {
   })
 })
 
+it("bounds real log files and only prunes expired Model Usage logs", () => {
+  const oldDebug = process.env.OPENCODE_COPILOT_DEBUG
+  const oldCache = process.env.XDG_CACHE_HOME
+  process.env.OPENCODE_COPILOT_DEBUG = "true"
+  process.env.XDG_CACHE_HOME = dir
+  try {
+    const debug = loadDebug("retention")
+    const expired = join(debug.logsDir, "log_copilot_plugin_1000.log")
+    const keep = join(debug.logsDir, "log_copilot_plugin_2000.log")
+    const unrelated = join(debug.logsDir, "notes.log")
+    const old = new Date(Date.now() - 31 * 86_400_000)
+    for (const path of [expired, keep, unrelated]) fs.writeFileSync(path, "fixture")
+    for (const path of [expired, unrelated]) fs.utimesSync(path, old, old)
+
+    const line = "x".repeat(4096)
+    for (let batch = 0; batch < 80; batch++) {
+      for (let i = 0; i < 12; i++) debug.log(line)
+      nextTick()
+    }
+    const previous = debug.logPath.replace(/\.log$/, ".prev.log")
+    expect(fs.statSync(debug.logPath).size).toBeLessThanOrEqual(2 * 1024 * 1024)
+    expect(fs.statSync(previous).size).toBeLessThanOrEqual(2 * 1024 * 1024)
+    expect(fs.existsSync(expired)).toBe(false)
+    expect(fs.readFileSync(keep, "utf8")).toBe("fixture")
+    expect(fs.readFileSync(unrelated, "utf8")).toBe("fixture")
+  } finally {
+    if (oldDebug === undefined) delete process.env.OPENCODE_COPILOT_DEBUG
+    else process.env.OPENCODE_COPILOT_DEBUG = oldDebug
+    if (oldCache === undefined) delete process.env.XDG_CACHE_HOME
+    else process.env.XDG_CACHE_HOME = oldCache
+  }
+})
+
 // ─── Hot paths stay quiet ───────────────────────────────────────────────────
 
 /**
@@ -230,32 +268,14 @@ const ANALYZE_DOMAIN_MARKERS = [
 describe("debug enabled: hot paths emit nothing", () => {
   let debug: typeof import("@model-usage/helpers/debug")
   let analyze: typeof import("@model-usage/analyze-domain")
-  let family: typeof import("@model-usage/v2/family-data")
 
   /** Every line the hot paths attempted to log (via the spied `log`). */
   let logged: unknown[][] = []
   let logSpy: { mockRestore: () => void } | null = null
 
-  const totals: FamilyTotals = {
-    sessionID: "root",
-    sessionCount: 1,
-    cost: 1,
-    tokensInput: 10,
-    tokensOutput: 5,
-    tokensReasoning: 0,
-    tokensCacheRead: 0,
-    tokensCacheWrite: 0,
-    tokens: 15,
-  }
-  const breakdown: FamilyModelUsage[] = []
-
-  let spies: Array<{ mockRestore: () => void }> = []
-  const fakeDb = { close: () => {} }
-
   beforeAll(() => {
     debug = require(debugPath) as typeof import("@model-usage/helpers/debug")
     analyze = require(join(modelUsageRoot, "analyze-domain.ts") + "?quiet") as typeof import("@model-usage/analyze-domain")
-    family = require(join(modelUsageRoot, "v2", "family-data.ts") + "?quiet") as typeof import("@model-usage/v2/family-data")
   })
 
   beforeEach(() => {
@@ -263,21 +283,9 @@ describe("debug enabled: hot paths emit nothing", () => {
     logSpy = spyOn(debug, "log").mockImplementation(((...args: unknown[]) => {
       logged.push(args)
     }) as typeof debug.log)
-    spies = [
-      spyOn(backendModule, "openUsageDatabase").mockImplementation(() => ({
-        db: fakeDb as never,
-        error: undefined,
-      })),
-      spyOn(dbModule, "queryFamilyTotals").mockImplementation(() => totals),
-      spyOn(dbModule, "queryFamilyModelBreakdown").mockImplementation(() => breakdown),
-      spyOn(fakeDb as unknown as { close: () => void }, "close").mockImplementation(() => {}),
-    ]
   })
 
   afterEach(() => {
-    family.closeSharedFamilyDatabases()
-    for (const spy of spies) spy.mockRestore()
-    spies = []
     if (logSpy) {
       logSpy.mockRestore()
       logSpy = null
@@ -304,7 +312,7 @@ describe("debug enabled: hot paths emit nothing", () => {
     }))
 
     expect(() =>
-      analyze.analyzeSessionMessages(messages, "session-1", null, null, null),
+      analyze.analyzeSessionMessages(messages, null, null, null, null),
     ).not.toThrow()
 
     // Positive control: the spy sees the other helpers' lines, so an empty
@@ -316,16 +324,5 @@ describe("debug enabled: hot paths emit nothing", () => {
       ANALYZE_DOMAIN_MARKERS.some((marker) => line.includes(marker)),
     )
     expect(analyzeDomainLines).toEqual([])
-  })
-
-  it("family-data's timing instrumentation stays off", async () => {
-    await family.requestFamilyUsage("root")
-
-    const timingLines = loggedLines().filter((line) => line.includes("[family-timing]"))
-    expect(timingLines).toEqual([])
-
-    // The spy is live on the same logger family-data imports.
-    debug.log("[family-timing] probe")
-    expect(loggedLines()).toContain("[family-timing] probe")
   })
 })

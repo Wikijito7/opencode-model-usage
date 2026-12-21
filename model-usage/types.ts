@@ -31,7 +31,7 @@ export interface ModelUsage {
   totalCacheRead: number
   /** Cache-write input tokens. */
   totalCacheWrite: number
-  /** Reasoning tokens (a subset of output for most providers). */
+  /** Reasoning telemetry; v2 stores it separately from visible output. */
   totalReasoning: number
 }
 
@@ -49,13 +49,9 @@ export interface UsageRow {
 /**
  * Aggregated usage for a window.
  *
- * `totalInput` is the non-cached (billed) input count; cache-read/write are
- * tracked separately because they bill at different rates. The dialog's
- * primary "Total" is the billed total (`input + output`), matching the
- * sidebar; the raw cache-inclusive total (`input + output + cacheRead +
- * cacheWrite`) is kept for token-share denominators and exports.
- * `totalReasoning` is reported separately (it overlaps output on some
- * providers), so it is never added to either total.
+ * `totalInput` is non-cached input. v2 shows input + cache writes + visible
+ * output + reasoning as its headline and per-model total; cache reads are a
+ * separate component. v1 retains its legacy presentation.
  */
 export interface UsageData {
   models: ModelUsage[]
@@ -69,29 +65,20 @@ export interface UsageData {
 
 // ─── System token analysis (Tier 1-4) ─────────────────────────────────────────
 
-export interface SystemFragment {
+export interface TokenEntry {
   label: string
   tokens: number
 }
 
-// Shape persisted by model-usage-server.ts to system-tokens.json
 export interface SystemSnapshot {
   /** char/4 estimate of the full assembled system prompt */
   t: number
   /** ms timestamp of last measurement */
   ts: number
   /** per-fragment char/4 breakdown (top-N + "other"); absent on legacy entries */
-  fragments?: SystemFragment[]
+  fragments?: TokenEntry[]
   /** raw assembled system prompt text; absent on legacy entries */
   rawText?: string
-}
-
-// Shape persisted by model-usage-server.ts to tool-defs.json
-export interface ToolDefFragment {
-  /** Human-readable tool label (e.g., "bash", "read", "grep") */
-  label: string
-  /** char/4 estimate of the tool's JSON schema */
-  tokens: number
 }
 
 export interface ToolDefSnapshot {
@@ -100,10 +87,9 @@ export interface ToolDefSnapshot {
   /** ms timestamp of last measurement */
   ts: number
   /** per-tool char/4 breakdown */
-  fragments: ToolDefFragment[]
+  fragments: TokenEntry[]
   /** raw assembled tool definitions text */
   rawText: string
 }
 
-export type SystemSource = "baseline DB" | "telemetry (est.)" | "server"
-
+export type SystemSource = "telemetry (est.)" | "server" | "final system (est.)"

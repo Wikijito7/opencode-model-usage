@@ -19,8 +19,10 @@ import type { ModelStat } from "./models"
  * reasoning>0) will show 0% — mirroring /usage which also excludes
  * reasoning from its SQL. Accepted edge case.
  */
-export function computeModelsTabLayout(stats: ModelStat[]): { sortedStats: ModelStat[]; totalModelTokens: number } {
-  const modelTokens = (st: ModelStat) => st.peakInputTokens + (st.cacheWrite ?? 0) + st.outputTokens
+export function computeModelsTabLayout(
+  stats: ModelStat[],
+  modelTokens: (st: ModelStat) => number = (st) => st.peakInputTokens + (st.cacheWrite ?? 0) + st.outputTokens,
+): { sortedStats: ModelStat[]; totalModelTokens: number } {
   const totalModelTokens = stats.reduce((acc, st) => acc + modelTokens(st), 0)
 
   const sortedStats = [...stats].sort((a, b) => {

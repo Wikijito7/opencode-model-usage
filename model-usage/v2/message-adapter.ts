@@ -17,6 +17,8 @@
  * No host API, no SolidJS — only structural types so `bun:test` can import it.
  */
 
+import { estimateContextMediaTokens } from "../helpers/tokens"
+
 // ─── v2 structural input (subset actually consumed) ──────────────────────────
 
 export interface V2ModelRef {
@@ -36,6 +38,7 @@ export interface V2ToolContent {
   readonly type: string
   readonly text?: string
   readonly uri?: string
+  readonly mime?: string
 }
 
 export interface V2ToolState {
@@ -84,6 +87,7 @@ export interface V2PromptFileAttachment {
   readonly name?: string
   readonly description?: string
   readonly mention?: V2PromptMention
+  readonly uri?: string
 }
 
 /**
@@ -126,6 +130,11 @@ export interface V2Message {
   readonly tokens?: V2Tokens
   readonly cost?: number
   readonly content?: readonly V2AssistantContent[]
+  readonly command?: string
+  readonly output?: { output?: string }
+  readonly location?: { directory?: string }
+  readonly metadata?: { background?: boolean }
+  readonly summary?: string
 }
 
 // ─── legacy shapes consumed by analyze-domain / helpers ──────────────────────
@@ -154,6 +163,7 @@ export interface LegacyPart {
     output?: string
     input?: unknown
     title?: string
+    media?: readonly { mime?: string }[]
   }
   /**
    * Legacy string carriers (`source`/`content`/`text`) still flow through as
@@ -189,6 +199,7 @@ export interface LegacyMessage {
 function toolOutput(content: readonly V2ToolContent[] | undefined): string {
   if (!content) return ""
   return content
+    .filter((c) => estimateContextMediaTokens(c.mime) === undefined)
     .map((c) => (c.type === "text" ? c.text ?? "" : c.uri ?? ""))
     .filter((s) => s.length > 0)
     .join("\n")
@@ -243,10 +254,11 @@ export function mapFileAttachment(raw: unknown): LegacyPart | null {
   const name = typeof f.name === "string" ? f.name : undefined
   const description = typeof f.description === "string" ? f.description : undefined
   const mention = normalizeMention(f.mention)
+  const uri = typeof f.uri === "string" && !f.uri.startsWith("data:") ? f.uri : undefined
 
   const isStructured = source !== undefined || data !== undefined || mime !== undefined
   if (isStructured) {
-    const label = mention?.text ?? name ?? (source?.type === "uri" ? source.uri : undefined)
+    const label = mention?.text ?? name ?? (source?.type === "uri" ? source.uri : uri)
     return {
       type: "file",
       ...(source ? { source } : {}),
@@ -255,12 +267,13 @@ export function mapFileAttachment(raw: unknown): LegacyPart | null {
       ...(name !== undefined ? { filename: name } : {}),
       ...(description !== undefined ? { description } : {}),
       ...(mention ? { mention } : {}),
+      ...(uri ? { uri } : {}),
       ...(label ? { text: label } : {}),
     }
   }
 
   // Legacy/defensive: plain string carriers only.
-  const carrier = [f.source, (f as Record<string, unknown>).content, (f as Record<string, unknown>).text, (f as Record<string, unknown>).path, (f as Record<string, unknown>).uri].find(
+  const carrier = [f.source, (f as Record<string, unknown>).content, (f as Record<string, unknown>).text, (f as Record<string, unknown>).path, uri].find(
     (v) => typeof v === "string" && v.length > 0,
   )
   return { type: "file", ...(carrier ? { source: carrier as string } : {}) }
@@ -275,6 +288,8 @@ function mapAssistant(m: V2Message): LegacyMessage {
       parts.push({ type: "reasoning", text: c.text ?? "" })
     } else if (c.type === "tool") {
       const title = c.state?.metadata?.title
+      const media = c.state?.content?.filter((part) => estimateContextMediaTokens(part.mime) !== undefined)
+        .map(({ mime }) => ({ mime }))
       parts.push({
         type: "tool",
         tool: c.name,
@@ -283,6 +298,7 @@ function mapAssistant(m: V2Message): LegacyMessage {
           output: toolOutput(c.state?.content),
           input: c.state?.input,
           ...(typeof title === "string" ? { title } : {}),
+          ...(media?.length ? { media } : {}),
         },
       })
     }
@@ -386,7 +402,8 @@ function mapSyntheticLike(m: V2Message): LegacyMessage | null {
  *   `resolveCompactionEvents` counts and the analyze loop skips (mirrors v1).
  *   `running`/`failed` compactions are lifecycle noise and are ignored so they
  *   cannot inflate the compaction count.
- * - all other message kinds (model-selected, idle, shell, …) are ignored
+ * - foreground shell output and location changes contribute synthetic context;
+ *   non-content lifecycle messages are ignored
  */
 export function toLegacyMessages(messages: readonly unknown[]): LegacyMessage[] {
   const out: LegacyMessage[] = []
@@ -411,8 +428,21 @@ export function toLegacyMessages(messages: readonly unknown[]): LegacyMessage[] 
         // Only a completed compaction is a real event. Legacy shapes without a
         // status remain accepted.
         if (m.status !== undefined && m.status !== "completed") break
-        out.push({ ...(m.id ? { id: m.id } : {}), info: { role: "user" }, parts: [{ type: "compaction" }] })
+        out.push({ ...(m.id ? { id: m.id } : {}), info: { role: "user" },
+          parts: [{ type: "compaction", ...(typeof m.summary === "string" ? { text: m.summary } : {}) }] })
         break
+      case "shell": {
+        if (m.metadata?.background || typeof m.command !== "string") break
+        const mapped = mapSyntheticLike({ ...m, text: `The following shell command was executed by the user:\n\nCommand:\n${m.command}\n\nOutput:\n${m.output?.output ?? ""}` })
+        if (mapped) out.push(mapped)
+        break
+      }
+      case "location-switched": {
+        if (typeof m.location?.directory !== "string") break
+        const mapped = mapSyntheticLike({ ...m, text: `The working directory has been changed to ${m.location.directory}.` })
+        if (mapped) out.push(mapped)
+        break
+      }
       default:
         break
     }

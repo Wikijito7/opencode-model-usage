@@ -35,7 +35,7 @@ import { PLUGIN_NAME, PLUGIN_VERSION } from "../version"
 const USAGE_LOADING_GRACE_MS = 500
 
 export function registerUsageCommand(context: Plugin.Context, host: WlibHost,
-  ledger: Pick<UsageLedgerClient, "cachedHistory" | "history" | "rescan" | "subscribe">,
+  ledger: Pick<UsageLedgerClient, "cachedHistory" | "history" | "rescan" | "subscribe" | "conversationModels">,
 ) {
   registerSlashCommand(host, {
     // Namespaced id + slash: OpenCode v2 owns `usage.show` / `/usage` for its
@@ -439,7 +439,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost,
         if (key === "enter" && sessionView()) {
           const list = topSessions()
           const s = list[selectedSessionIdx()]
-          if (s) openAnalyze(context, host, s.id)
+          if (s) openAnalyze(host, s.id, ledger)
           return true
         }
         if (key === "up" && sessionView()) {

@@ -32,13 +32,14 @@ beforeAll(async () => {
   mock.module(pluginPath("v2", "usage-ledger-client.ts"), () => ({
     createUsageLedgerClient: (models: unknown) => { calls.push(["start ledger", models]); return client },
   }))
-  mock.module(pluginPath("v2", "family-data.ts"), () => ({
-    enableFamilyUsageWorker: () => calls.push(["enable family worker"]),
-    disposeFamilyUsageWorker: () => calls.push(["dispose family worker"]),
+  mock.module(pluginPath("v2", "session-analysis-client.ts"), () => ({
+    enableSessionAnalysisWorker: () => calls.push(["enable analysis worker"]),
+    disposeSessionAnalysisWorker: () => calls.push(["dispose analysis worker"]),
   }))
   mock.module(pluginPath("v2", "usage.tsx"), () => ({ registerUsageCommand: () => calls.push(["usage command"]) }))
   mock.module(pluginPath("v2", "analyze.tsx"), () => ({
     registerAnalyzeCommand: () => calls.push(["analyze command"]),
+    clearRecentAnalysis: () => calls.push(["clear analyses"]),
   }))
   const entry = await import(pluginPath("tui.tsx"))
   setup = entry.default.setup
@@ -54,7 +55,7 @@ describe("TUI ledger cutover", () => {
     const dispose = setup(context)
     try {
       expect(calls).toEqual([
-        ["enable family worker"], ["start ledger", [{ providerID: "provider", modelID: "model", cost: [{ input: 1, output: 2 }] }]],
+        ["enable analysis worker"], ["start ledger", [{ providerID: "provider", modelID: "model", cost: [{ input: 1, output: 2 }] }]],
         ["slot", "sidebar.content"], ["usage command"], ["analyze command"],
       ])
     } finally { dispose() }
@@ -70,7 +71,7 @@ describe("TUI ledger cutover", () => {
     dispose()
     dispose()
     expect(handles.size).toBe(0)
-    expect(calls.slice(-2)).toEqual([["dispose ledger"], ["dispose family worker"]])
+    expect(calls.slice(-3)).toEqual([["dispose ledger"], ["dispose analysis worker"], ["clear analyses"]])
     expect(calls.filter(([kind]) => kind === "dispose ledger")).toHaveLength(1)
   })
 })

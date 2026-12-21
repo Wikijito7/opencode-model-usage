@@ -771,6 +771,35 @@ describe("ANALYZE_EXPORT_FORMATS", () => {
 // ─── buildAnalyzeExportData ──────────────────────────────────────────────────
 
 describe("buildAnalyzeExportData", () => {
+  it("exports the v2 Models tab input, output, and total in every format", () => {
+    const analysis = makeAnalysis()
+    analysis.modelStats = [makeModelStat({
+      providerID: "github-copilot", modelID: "gpt-6-luna", msgCount: 385,
+      inputTokens: 1_152, outputTokens: 208_218, cacheRead: 60_359_131,
+      cacheWrite: 2_946_024, reasoningTokens: 299_900, cost: 1.59,
+    })]
+    const scope = { models: "conversation", cost: "conversation" } as const
+    const data = buildAnalyzeExportData(analysis, SESSION_ID, scope)
+    const json = JSON.parse(buildJson(data))
+    expect(json.usageScope).toEqual(scope)
+    expect(json.modelStats).toEqual([{
+      providerID: "github-copilot", modelID: "gpt-6-luna", msgCount: 385,
+      inputTokens: 2_947_176, outputTokens: 508_118, totalTokens: 3_455_294,
+      cacheRead: 60_359_131, cacheWrite: 2_946_024, reasoningTokens: 299_900, cost: 1.59,
+    }])
+    const markdown = buildMarkdown(data)
+    expect(markdown).toContain("## Models in conversation (incl. subagents)")
+    expect(markdown).toContain("| Input (incl. cache writes) | Output (incl. reasoning) |")
+    expect(markdown).toContain("| 385 | 2,947,176 | 508,118 | 60,359,131 | 2,946,024 | 299,900 | 3,455,294 | $1.59 |")
+    const text = buildText(data)
+    expect(text).toContain("2,947,176 tokens input (incl. cache writes) · 508,118 tokens output (incl. reasoning)")
+    expect(text).toContain("3,455,294 tokens total · $1.59")
+
+    const fallback = buildAnalyzeExportData(analysis, SESSION_ID, { models: "current-session", cost: "current-session" })
+    expect(fallback.modelStats).toEqual(data.modelStats)
+    expect(buildMarkdown(fallback)).toContain("## Models in current session")
+  })
+
   it("maps every AnalysisData field to AnalyzeExportData", () => {
     const analysis = makeAnalysis()
     const result = buildAnalyzeExportData(analysis, SESSION_ID)

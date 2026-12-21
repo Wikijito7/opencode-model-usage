@@ -1,29 +1,11 @@
 import { describe, it, expect, mock, beforeAll, beforeEach } from "bun:test"
 import { join } from "node:path"
-
-/**
- * Behaviour tests for the v2 `/analyze` dialog controller.
- *
- * `openAnalyze` is a JSX/Solid function, so the (uninstalled) host packages are
- * virtualized: the JSX runtime returns plain `{ type, props }` descriptors (let
- * us walk the rendered text), `solid-js` gives working signals plus immediate
- * `onMount`, and `analyze-domain` is replaced with a counter stub. That keeps
- * the assertions on controller logic — command identity, the message
- * fingerprint cache, the post-change settle pass, and the raw message count —
- * instead of on OpenTUI rendering.
- */
+import type { SessionAnalysisResult } from "@model-usage/v2/session-analysis"
 
 const root = join(import.meta.dir, "..", "..", "..", "model-usage")
-const analyzeDomainPath = join(root, "analyze-domain.ts")
 
-/**
- * Family aggregates are the authoritative DB layer, requested asynchronously
- * after the in-memory analysis paints. Virtualize the boundary so tests can
- * hold the response, resolve it late, or resolve it with a snapshot.
- */
 const familyState = {
   requests: [] as string[],
-  syncCalls: 0,
   /** When true the request stays pending until its resolver is called. */
   deferred: false,
   snapshot: null as unknown,
@@ -32,80 +14,33 @@ const familyState = {
 
 const state = {
   analyzeCalls: 0,
-  snapshotCalls: 0,
-  baselineCalls: 0,
-  overrideCalls: 0,
-  lastLegacyMessageCount: -1,
+  messages: [] as unknown[],
+  revisions: [] as (string | undefined)[],
 }
 
-mock.module(analyzeDomainPath, () => ({
-  loadSystemSnapshot: () => {
-    state.snapshotCalls++
-    return null
-  },
-  loadBaselineTokens: () => {
-    state.baselineCalls++
-    return null
-  },
-  loadFinalSystemOverride: () => {
-    state.overrideCalls++
-    return null
-  },
-  analyzeSessionMessages: (messages: readonly unknown[]) => {
+mock.module(join(root, "v2", "session-analysis-client.ts"), () => ({
+  requestSessionAnalysis: (_sessionID: string, previous?: string): Promise<SessionAnalysisResult> => {
+    state.revisions.push(previous)
+    const revision = JSON.stringify(state.messages)
+    if (revision === previous) return Promise.resolve({ kind: "unchanged" })
     state.analyzeCalls++
-    state.lastLegacyMessageCount = messages.length
-    return {
+    return Promise.resolve({ kind: "ready", revision, messageCount: state.messages.length, analysis: {
       categories: [{ name: "USER", totalTokens: 1234, entries: [{ label: "prompt", tokens: 1234 }] }],
-      estimatedTotal: 1234,
-      topContributors: [],
-      hasToolsSection: false,
-      messageCount: messages.length,
-      modelStats: [],
-      switchesCount: 0,
-      compactionSummary: null,
-      sessionCost: 0,
-      hotspotResults: [],
-      rawSystemText: "",
-      rawToolDefsText: "",
-      toolDefsTokens: 0,
-      syntheticTokens: 0,
-    }
+      estimatedTotal: 1234, topContributors: [], hasToolsSection: false, messageCount: state.messages.length,
+      modelStats: [], switchesCount: 0, compactionSummary: null, sessionCost: 0, hotspotResults: [],
+      rawSystemText: "", rawToolDefsText: "", toolDefsTokens: 0, syntheticTokens: 0,
+    } })
   },
 }))
 
-mock.module(join(root, "v2", "family-data.ts"), () => ({
-  loadFamilyUsage: () => {
-    familyState.syncCalls++
-    return familyState.snapshot
-  },
-  loadFamilyUsageShared: () => null,
-  closeSharedFamilyDatabases: () => {},
-  warmSharedFamilyDatabase: () => false,
-  enableFamilyUsageWorker: () => {},
-  warmFamilyUsageWorker: () => {},
-  disposeFamilyUsageWorker: () => {},
-  requestFamilyUsage: (sessionID: string) => {
+const ledger = {
+  conversationModels: (sessionID: string) => {
     familyState.requests.push(sessionID)
-    if (!familyState.deferred) return Promise.resolve(familyState.snapshot)
-    return new Promise<unknown>((resolve) => {
-      familyState.pending.push({ sessionID, resolve })
-    })
+    if (!familyState.deferred) return Promise.resolve(familyState.snapshot as any)
+    return new Promise<any>((resolve) => familyState.pending.push({ sessionID, resolve }))
   },
-  modelStatsFromBreakdown: (breakdown: readonly Record<string, any>[]) =>
-    breakdown.map((row) => ({
-      providerID: row.providerID,
-      modelID: row.modelID,
-      msgCount: row.messages ?? 0,
-      inputTokens: row.tokensInput ?? 0,
-      outputTokens: row.tokensOutput ?? 0,
-      cacheRead: row.tokensCacheRead ?? 0,
-      cacheWrite: row.tokensCacheWrite ?? 0,
-      reasoningTokens: row.tokensReasoning ?? 0,
-      cost: row.cost ?? 0,
-      visibleOutputTokens: row.tokensOutput ?? 0,
-      peakInputTokens: 0,
-    })),
-}))
+  subscribe: () => () => {},
+}
 
 mock.module("@opentui/solid/jsx-dev-runtime", () => ({
   Fragment: Symbol("Fragment"),
@@ -159,14 +94,12 @@ beforeAll(async () => {
 })
 
 beforeEach(() => {
+  analyze.clearRecentAnalysis()
   state.analyzeCalls = 0
-  state.snapshotCalls = 0
-  state.baselineCalls = 0
-  state.overrideCalls = 0
-  state.lastLegacyMessageCount = -1
+  state.messages = []
+  state.revisions = []
 
   familyState.requests = []
-  familyState.syncCalls = 0
   familyState.deferred = false
   familyState.snapshot = null
   familyState.pending = []
@@ -207,7 +140,6 @@ interface Harness {
 }
 
 function makeHarness(): Harness {
-  let messages: unknown[] = []
   let tree: unknown = null
   let renderFn: (() => unknown) | null = null
   let closeCb: (() => void) | null = null
@@ -270,13 +202,13 @@ function makeHarness(): Harness {
 
   const context: any = {
     ui: { router: { current: () => ({ type: "session", sessionID: "ses_current" }) } },
-    data: { session: { message: { list: () => messages } } },
+    data: { session: { message: { list: () => { throw new Error("Analyze must not read the TUI message window") } } } },
   }
 
   return {
     host,
     context,
-    setMessages: (next) => { messages = next },
+    setMessages: (next) => { state.messages = next },
     getTree: () => tree,
     paint,
     runCommand: (name) => {
@@ -314,7 +246,7 @@ describe("analyze command identity", () => {
       ui: { router: { current: () => ({ type: "home" }) } },
     }
 
-    analyze.registerAnalyzeCommand(context, host)
+    analyze.registerAnalyzeCommand(context, host, ledger)
 
     expect(registered).not.toBeNull()
     expect(registered.name).toBe("model-usage.analyze.show")
@@ -326,82 +258,61 @@ describe("analyze command identity", () => {
   })
 })
 
-describe("analyze message fingerprint + settle pass", () => {
-  it("skips analysis when the message projection is unchanged, then reruns once after a change settles", () => {
+describe("analyze transcript worker", () => {
+  it("reopens a recently analyzed session without hiding the cached history", async () => {
+    state.messages = Array.from({ length: 42 }, (_, id) => ({ id, text: "hello" }))
+    const first = makeHarness()
+    try {
+      analyze.openAnalyze(first.host, "recent", ledger)
+      first.timers[0]()
+      await Promise.resolve()
+      expect(state.analyzeCalls).toBe(1)
+    } finally { first.close(); first.restore() }
+
+    const reopened = makeHarness()
+    try {
+      analyze.openAnalyze(reopened.host, "recent", ledger)
+      expect(collectText(reopened.getTree()).join("")).toContain("42 msgs")
+      expect(state.revisions).toHaveLength(1)
+      expect(collectText(reopened.getTree()).join("")).not.toContain("Loading session history")
+    } finally { reopened.close(); reopened.restore() }
+  })
+
+  it("uses the complete worker count, reuses unchanged revisions, and refreshes same-length edits", async () => {
     const h = makeHarness()
     try {
-      const user = { id: "u1", type: "user", text: "hello" }
-      const assistant = {
-        id: "a1",
-        type: "assistant",
-        model: { id: "m", providerID: "p" },
-        tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
-        cost: 0,
-        content: [{ type: "text", text: "hi" }],
-      }
-      // A host notice the adapter intentionally skips: it is real in the raw
-      // projection, so the header count must include it.
-      const notice = { id: "n1", type: "idle" }
-      h.setMessages([user, assistant, notice])
-
-      analyze.openAnalyze(h.context, h.host, "ses_test")
-
-      // First analysis is deferred one tick so the dialog shell paints first.
-      expect(state.analyzeCalls).toBe(0)
-      expect(collectText(h.getTree()).join("")).toContain("Loading session messages")
+      // More messages than the TUI normally projects at first paint.
+      h.setMessages(Array.from({ length: 42 }, (_, id) => ({ id, text: "hello" })))
+      analyze.openAnalyze(h.host, "ses_test", ledger)
+      expect(state.revisions).toHaveLength(0)
       h.timers[0]()
+      await Promise.resolve()
       h.paint()
-
+      expect(collectText(h.getTree()).join("")).toContain("42 msgs")
       expect(state.analyzeCalls).toBe(1)
-      expect(state.snapshotCalls).toBe(1)
-      expect(state.baselineCalls).toBe(1)
-      expect(state.overrideCalls).toBe(1)
-      // Only two of the three raw messages are token-bearing after mapping.
-      expect(state.lastLegacyMessageCount).toBe(2)
 
-      const header = collectText(h.getTree()).join("")
-      expect(header).toContain("3 msgs")
-
-      // First load does not schedule a settle pass (nothing was settling).
-      const timersAfterFirstLoad = h.timers.length
-
-      // 60s poll over an unchanged projection: the fingerprint short-circuits
-      // before re-reading the snapshot or re-running the analysis.
       h.fireInterval()
+      await Promise.resolve()
+      expect(state.revisions[1]).toBeDefined()
       expect(state.analyzeCalls).toBe(1)
-      expect(state.snapshotCalls).toBe(1)
-      expect(h.timers.length).toBe(timersAfterFirstLoad)
 
-      // Content appended: the signature changes, analysis reruns once, and a
-      // settle pass is scheduled to pick up debounced server snapshots.
-      h.setMessages([
-        user,
-        assistant,
-        notice,
-        { ...assistant, id: "a2", content: [{ type: "text", text: "second turn" }] },
-      ])
+      h.setMessages(state.messages.map((item, i) => i === 0 ? { id: 0, text: "world" } : item))
       h.fireInterval()
+      h.paint()
+      // Don't clear an existing result while the worker is in flight.
+      expect(collectText(h.getTree()).join("")).toContain("42 msgs")
+      await Promise.resolve()
       expect(state.analyzeCalls).toBe(2)
-      expect(state.snapshotCalls).toBe(2)
-      expect(h.timers.length).toBeGreaterThan(timersAfterFirstLoad)
-
-      const settle = h.timers[h.timers.length - 1]
-      settle()
-      // Forced re-read even though the projection is now unchanged.
-      expect(state.analyzeCalls).toBe(3)
-      expect(state.snapshotCalls).toBe(3)
-    } finally {
-      h.close()
-      h.restore()
-    }
+      h.runCommand("analyze.reload")
+      expect(state.revisions.at(-1)).toBeUndefined()
+    } finally { h.close(); h.restore() }
   })
 
   it("does not analyze when there is no active session", () => {
     const h = makeHarness()
     try {
-      analyze.openAnalyze(h.context, h.host, "")
+      analyze.openAnalyze(h.host, "", ledger)
       expect(state.analyzeCalls).toBe(0)
-      expect(state.snapshotCalls).toBe(0)
       expect(collectText(h.getTree()).join("")).toContain("No active session")
     } finally {
       h.close()
@@ -429,23 +340,25 @@ describe("analyze authoritative family aggregates", () => {
         cost,
         tokensInput: 1_000,
         tokensOutput: outputTokens,
-        tokensReasoning: 0,
-        tokensCacheRead: 0,
-        tokensCacheWrite: 0,
-        tokens: 1_000 + outputTokens,
+        tokensReasoning: 10,
+        tokensCacheRead: 300,
+        tokensCacheWrite: 20,
+        tokens: 1_320 + outputTokens,
       },
-      breakdown: [
+      attribution: null,
+      models: [
         {
           providerID: "anthropic",
           modelID: "claude",
           cost,
-          tokensInput: 1_000,
-          tokensOutput: outputTokens,
-          tokensCacheRead: 0,
-          tokensCacheWrite: 0,
-          tokensReasoning: 0,
-          tokens: 1_000 + outputTokens,
-          messages: 2,
+          inputTokens: 1_000,
+          outputTokens,
+          visibleOutputTokens: outputTokens,
+          cacheRead: 300,
+          cacheWrite: 20,
+          reasoningTokens: 10,
+          msgCount: 2,
+          peakInputTokens: 0,
         },
       ],
     }
@@ -463,8 +376,9 @@ describe("analyze authoritative family aggregates", () => {
     try {
       h.setMessages([user, assistant])
       familyState.deferred = true
-      analyze.openAnalyze(h.context, h.host, "ses_test")
+      analyze.openAnalyze(h.host, "ses_test", ledger)
       h.timers[0]()
+      await flushMicrotasks()
       h.paint()
 
       // In-memory analysis is already visible; the DB family request is in
@@ -482,9 +396,13 @@ describe("analyze authoritative family aggregates", () => {
 
       // The session cost is the authoritative DB total, not the in-memory 0.
       h.runCommand("analyze.tabRight") // context → models
+      h.paint()
+      expect(collectText(h.getTree()).join("")).toContain("↑ 1,020  ↓ 510")
+      expect(collectText(h.getTree()).join("")).toContain("1,530 tokens (100.0%)")
       h.runCommand("analyze.tabRight") // models → extra
       h.paint()
-      expect(collectText(h.getTree()).join("")).toContain("Session cost: $2.50")
+      expect(collectText(h.getTree()).join("")).toContain("Conversation cost: $2.50")
+      expect(collectText(h.getTree()).join("")).toContain("total 1,530 tokens across 1 session")
     } finally {
       h.close()
       h.restore()
@@ -496,14 +414,16 @@ describe("analyze authoritative family aggregates", () => {
     try {
       h.setMessages([user, assistant])
       familyState.deferred = true
-      analyze.openAnalyze(h.context, h.host, "ses_test")
+      analyze.openAnalyze(h.host, "ses_test", ledger)
       h.timers[0]()
+      await flushMicrotasks()
       h.paint()
       expect(familyState.pending).toHaveLength(1)
 
       // A message change triggers a newer analysis + family request.
       h.setMessages([user, assistant, { ...assistant, id: "a2" }])
       h.fireInterval()
+      await flushMicrotasks()
       expect(state.analyzeCalls).toBe(2)
       expect(familyState.pending).toHaveLength(2)
 
@@ -522,7 +442,7 @@ describe("analyze authoritative family aggregates", () => {
       h.runCommand("analyze.tabRight")
       h.runCommand("analyze.tabRight")
       h.paint()
-      expect(collectText(h.getTree()).join("")).toContain("Session cost: $9.50")
+      expect(collectText(h.getTree()).join("")).toContain("Conversation cost: $9.50")
     } finally {
       h.close()
       h.restore()

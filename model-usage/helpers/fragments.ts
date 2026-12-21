@@ -1,4 +1,4 @@
-import type { SystemFragment } from "../types"
+import type { TokenEntry } from "../types"
 import { estimateTokens } from "./tokens"
 
 /**
@@ -23,7 +23,7 @@ const PLUGIN_INJECTION_MARKER = /^(jungle-mode\/|persona-injector)/
 // blank line separator instead of the usual two).
 const AGENT_PREAMBLE = /^(You are (OpenCode|opencode)\b|You are (the )?(\*\*)?Lead Coordinator Agent(\*\*)?|You are an? (interactive CLI|specialized|agent|software))/i
 
-export function splitSystemFragments(systemText: string, maxFragments = 100): SystemFragment[] {
+export function splitSystemFragments(systemText: string, maxFragments = 100): TokenEntry[] {
   if (!systemText || systemText.trim().length === 0) return []
   const lines = systemText.split("\n")
   const buckets: { label: string; text: string }[] = []
@@ -176,7 +176,7 @@ export function splitSystemFragments(systemText: string, maxFragments = 100): Sy
   }
   push()
 
-  const frags: SystemFragment[] = []
+  const frags: TokenEntry[] = []
   let otherMarkerlessTokens = 0
 
   for (const b of buckets) {

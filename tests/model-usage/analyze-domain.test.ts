@@ -51,6 +51,20 @@ function estimateTokens(text: string): number {
 // ─── Suite: analyzeSessionMessages ───────────────────────────────────────────
 
 describe("analyzeSessionMessages", () => {
+  it("uses the supplied tool snapshot without loading it from disk", () => {
+    const rawText = "read: Read a file"
+    const result = analyzeSessionMessages(
+      [makeUserMessage("hello")],
+      { t: 4, ts: 1, rawText, fragments: [{ label: "read", tokens: 4 }] },
+      null,
+      null,
+    )
+
+    expect(result.rawToolDefsText).toBe(rawText)
+    expect(result.categories.find((category) => category.name === "TOOL DEFS")?.entries)
+      .toEqual([{ label: "read", tokens: 4 }])
+  })
+
   // ─── 1. Cross-validated tier resolution (server + telemetry) ─────────────
   it("uses server snapshot when both server and telemetry are available, with residual TOOL DEFS", () => {
     const userMsg = makeUserMessage("Hello, how are you?")
@@ -70,7 +84,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-session-1",
+      null,
       serverSnapshot,
       null,
     )
@@ -108,7 +122,7 @@ describe("analyzeSessionMessages", () => {
           "hi there",
         ),
       ],
-      "reasoning-session",
+      null,
       null,
       null,
     )
@@ -131,7 +145,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-session-2",
+      null,
       null, // no server snapshot
       null,
     )
@@ -178,7 +192,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-session-3",
+      null,
       serverSnapshot,
       null,
     )
@@ -208,7 +222,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-session-4",
+      null,
       null,  // no server
       null,  // no baseline
     )
@@ -228,7 +242,7 @@ describe("analyzeSessionMessages", () => {
   it("returns empty categories for empty messages", () => {
     const result = analyzeSessionMessages(
       [],
-      "test-session-empty",
+      null,
       null,
       null,
     )
@@ -252,7 +266,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-session-5",
+      null,
       null,
       null,
     )
@@ -287,7 +301,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-session-all-synth",
+      null,
       null,
       null,
     )
@@ -320,7 +334,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-session-paired-synth",
+      null,
       null,
       null,
     )
@@ -353,7 +367,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-session-6",
+      null,
       serverSnapshot,
       null,
     )
@@ -388,7 +402,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-session-7",
+      null,
       serverSnapshot,
       null,
     )
@@ -426,7 +440,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-session-no-frags",
+      null,
       serverSnapshot,
       null,
     )
@@ -464,7 +478,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, compactionAssistantMsg, normalAssistantMsg],
-      "test-session-compaction",
+      null,
       serverSnapshot,
       null,
     )
@@ -496,7 +510,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-session-sort",
+      null,
       serverSnapshot,
       null,
     )
@@ -523,7 +537,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-session-count",
+      null,
       serverSnapshot,
       null,
     )
@@ -545,7 +559,7 @@ describe("analyzeSessionMessages", () => {
           parts: [],
         },
       ],
-      "test-empty-parts",
+      null,
       null,
       null,
     )
@@ -575,7 +589,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-file-derived-text",
+      null,
       null,
       null,
     )
@@ -592,7 +606,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-file-uri",
+      null,
       null,
       null,
     )
@@ -609,7 +623,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-file-legacy",
+      null,
       null,
       null,
     )
@@ -627,7 +641,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-file-inline",
+      null,
       null,
       null,
     )
@@ -653,7 +667,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-file-metadata-only",
+      null,
       null,
       null,
     )
@@ -673,7 +687,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [userMsg, assistantMsg],
-      "test-file-null-source",
+      null,
       null,
       null,
     )
@@ -727,7 +741,7 @@ describe("analyzeSessionMessages", () => {
           completedTool("glob", "y"),
         ]),
       ],
-      "test-tool-input-object",
+      null,
       null,
       null,
     )
@@ -751,7 +765,7 @@ describe("analyzeSessionMessages", () => {
             completedTool("glob", "y"),
           ]),
         ],
-        `test-tool-input-${kind}`,
+        null,
         null,
         null,
       )
@@ -794,7 +808,7 @@ describe("analyzeSessionMessages", () => {
       parts: [attachment, tool],
     }
 
-    const result = analyzeSessionMessages([message], "typed-fixture", null, null)
+    const result = analyzeSessionMessages([message], null, null, null)
     expect(result.messageCount).toBe(1)
   })
 
@@ -810,7 +824,7 @@ describe("analyzeSessionMessages", () => {
 
     const result = analyzeSessionMessages(
       [makeUserMessage("Hello!"), makeAssistantMessage({ input: 100 }, "Hi!")],
-      "test-raw-text",
+      null,
       serverSnapshot,
       null,
     )
@@ -841,7 +855,7 @@ Follow the guide.`
 
     const result = analyzeSessionMessages(
       [makeUserMessage("Hello!"), makeAssistantMessage({ input: 100 }, "Hi!")],
-      "test-override",
+      null,
       serverSnapshot,
       null,
       override,
@@ -871,7 +885,7 @@ Follow the guide.`
 
     const result = analyzeSessionMessages(
       [makeUserMessage("Hello!"), makeAssistantMessage({ input: 100 }, "Hi!")],
-      "test-no-override",
+      null,
       serverSnapshot,
       null,
       null,

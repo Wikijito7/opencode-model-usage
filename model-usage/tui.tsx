@@ -23,16 +23,16 @@ import { createV2Host } from "./wlib/src/host/v2"
 import LedgerSidebar from "./v2/ledger-sidebar"
 import { effectiveLedgerPrices } from "./v2/ledger-sidebar-domain"
 import { createUsageLedgerClient } from "./v2/usage-ledger-client"
-import { disposeFamilyUsageWorker, enableFamilyUsageWorker } from "./v2/family-data"
+import { disposeSessionAnalysisWorker, enableSessionAnalysisWorker } from "./v2/session-analysis-client"
 import { registerUsageCommand } from "./v2/usage"
-import { registerAnalyzeCommand } from "./v2/analyze"
+import { clearRecentAnalysis, registerAnalyzeCommand } from "./v2/analyze"
 
 export default Plugin.define({
   id: "model-usage",
   setup(context) {
     const host = createV2Host(context)
 
-    enableFamilyUsageWorker()
+    enableSessionAnalysisWorker()
     const client = createUsageLedgerClient(effectiveLedgerPrices(context.data.location.model.list(context.location)))
 
     let disposed = false
@@ -52,7 +52,7 @@ export default Plugin.define({
     })
 
     registerUsageCommand(context, host, client)
-    registerAnalyzeCommand(context, host)
+    registerAnalyzeCommand(context, host, client)
 
     return () => {
       if (disposed) return
@@ -61,7 +61,8 @@ export default Plugin.define({
         try { off() } catch { /* already disposed */ }
       }
       client.dispose()
-      disposeFamilyUsageWorker()
+      disposeSessionAnalysisWorker()
+      clearRecentAnalysis()
     }
   },
 })
