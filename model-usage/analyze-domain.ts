@@ -1,5 +1,6 @@
-import { existsSync, readFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { existsSync } from "node:fs"
+import { resolveHostDatabasePath } from "./helpers/paths"
+import { readSessionSnapshots } from "./helpers/snapshot-store"
 import { estimateTokens, rawPromptTokens, scaleEntries, estimateVisibleOutputTokens } from "./helpers/tokens"
 import { PREVIEW_MAX_LEN } from "./helpers/format"
 import { resolveCompactionEvents } from "./helpers/compaction"
@@ -133,21 +134,8 @@ export interface AnalysisData {
 }
 
 // ── Tier 3: system snapshot from server plugin ──────────────────────────────
-// Reads the LATEST measurement persisted by model-usage-server.ts.
-// Returns {total (char/4), fragments, ts} or null when the server
-// plugin has never fired for this session (e.g. cold start, V2-only).
 export function loadSystemSnapshot(sessionID: string): SystemSnapshot | null {
-  const file = `${homedir()}/.config/opencode/plugins/model-usage/system-tokens.json`
-  try {
-    if (!existsSync(file)) return null
-    const raw = readFileSync(file, "utf-8")
-    const data = JSON.parse(raw) as Record<string, SystemSnapshot>
-    const entry = data[sessionID]
-    if (entry && typeof entry.t === "number") return entry
-  } catch {
-    /* ignore */
-  }
-  return null
+  return readSessionSnapshots(sessionID).system
 }
 
 // ── Final system override (persona-injector sidecar) ─────────────────────────
@@ -166,21 +154,8 @@ export function loadFinalSystemOverride(sessionID: string): string | null {
   return null
 }
 
-// ── Tool definitions snapshot from server plugin ────────────────────────────
-// Reads the LATEST tool definitions persisted by model-usage-server.ts
-// via the "tool.definition" hook to tool-defs.json.
 export function loadToolDefsSnapshot(sessionID: string): ToolDefSnapshot | null {
-  const file = `${homedir()}/.config/opencode/plugins/model-usage/tool-defs.json`
-  try {
-    if (!existsSync(file)) return null
-    const raw = readFileSync(file, "utf-8")
-    const data = JSON.parse(raw) as Record<string, ToolDefSnapshot>
-    const entry = data[sessionID]
-    if (entry && typeof entry.t === "number" && entry.fragments && entry.fragments.length > 0) {
-      return entry
-    }
-  } catch { /* ignore */ }
-  return null
+  return readSessionSnapshots(sessionID).tools
 }
 
 // ── Tier 1: V2 baseline DB ──────────────────────────────────────────────────
@@ -189,7 +164,7 @@ export function loadToolDefsSnapshot(sessionID: string): ToolDefSnapshot | null 
 // text — we tokenise with char/4. Returns null on V1 (table empty)
 // or older builds (table absent).
 export function loadBaselineTokens(sessionID: string): number | null {
-  const dbPath = `${homedir()}/.local/share/opencode/opencode.db`
+  const dbPath = resolveHostDatabasePath()
   if (!existsSync(dbPath)) return null
   const baseline = loadBaseline(dbPath, sessionID)
   if (!baseline) return null

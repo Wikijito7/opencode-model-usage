@@ -61,21 +61,6 @@ function jsonResponse(
   }
 }
 
-/** Minimal Response double for the legacy HTML page. */
-function htmlResponse(
-  html: string,
-  init: { ok?: boolean; status?: number } = {},
-): any {
-  return {
-    ok: init.ok ?? true,
-    status: init.status ?? 200,
-    text: async () => html,
-    json: async () => {
-      throw new Error("not json")
-    },
-  }
-}
-
 beforeEach(() => {
   savedEnv = {}
   for (const key of ENV_KEYS) {
@@ -194,31 +179,31 @@ describe("getGoAuth precedence", () => {
     process.env.OPENCODE_GO_AUTH_COOKIE = "cookie-value"
     stubAuthJson({ "opencode-go": { type: "oauth", key: "file-key" } })
 
-    expect(getGoAuth()).toEqual({ type: "cookie", value: "cookie-value" })
+    expect(getGoAuth()).toEqual({ type: "legacy" })
   })
 
   it("ignores an auth.json entry with no key and falls back to cookie", () => {
     process.env.OPENCODE_GO_AUTH_COOKIE = "cookie-value"
     stubAuthJson({ "opencode-go": { type: "api" } })
 
-    expect(getGoAuth()).toEqual({ type: "cookie", value: "cookie-value" })
+    expect(getGoAuth()).toEqual({ type: "legacy" })
   })
 
   it("ignores an auth.json entry whose key is empty or not a string", () => {
     process.env.OPENCODE_GO_AUTH_COOKIE = "cookie-value"
 
     stubAuthJson({ "opencode-go": { type: "api", key: "" } })
-    expect(getGoAuth()).toEqual({ type: "cookie", value: "cookie-value" })
+    expect(getGoAuth()).toEqual({ type: "legacy" })
 
     stubAuthJson({ "opencode-go": { type: "api", key: 123 } })
-    expect(getGoAuth()).toEqual({ type: "cookie", value: "cookie-value" })
+    expect(getGoAuth()).toEqual({ type: "legacy" })
   })
 
   it("ignores a whitespace-only OPENCODE_GO_API_KEY and falls through to the cookie", () => {
     process.env.OPENCODE_GO_API_KEY = "   \t\n"
     process.env.OPENCODE_GO_AUTH_COOKIE = "cookie-value"
 
-    expect(getGoAuth()).toEqual({ type: "cookie", value: "cookie-value" })
+    expect(getGoAuth()).toEqual({ type: "legacy" })
     // A blank env key must not short-circuit; the auth file is still consulted.
     expect(existsSpy).toHaveBeenCalled()
   })
@@ -246,7 +231,7 @@ describe("getGoAuth precedence", () => {
     process.env.OPENCODE_GO_AUTH_COOKIE = "cookie-value"
     stubAuthJson({ "opencode-go": { type: "api", key: "   " } })
 
-    expect(getGoAuth()).toEqual({ type: "cookie", value: "cookie-value" })
+    expect(getGoAuth()).toEqual({ type: "legacy" })
   })
 
   it("ignores a whitespace-only auth.json key and returns null without a cookie", () => {
@@ -272,7 +257,7 @@ describe("getGoAuth precedence", () => {
     process.env.OPENCODE_GO_AUTH_COOKIE = "cookie-value"
     stubAuthJson({ "opencode-go": { type: "api", key: "  " } })
 
-    expect(getGoAuth()).toEqual({ type: "cookie", value: "cookie-value" })
+    expect(getGoAuth()).toEqual({ type: "legacy" })
   })
 
   it("survives a malformed auth.json and falls back to cookie", () => {
@@ -280,14 +265,14 @@ describe("getGoAuth precedence", () => {
     existsSpy.mockImplementation(() => true)
     readSpy.mockImplementation(() => "{ not valid json")
 
-    expect(getGoAuth()).toEqual({ type: "cookie", value: "cookie-value" })
+    expect(getGoAuth()).toEqual({ type: "legacy" })
   })
 
   it("falls back to OPENCODE_GO_AUTH_COOKIE when auth.json has no opencode-go entry", () => {
     process.env.OPENCODE_GO_AUTH_COOKIE = "cookie-value"
     stubAuthJson({ github: { type: "oauth", key: "gh" } })
 
-    expect(getGoAuth()).toEqual({ type: "cookie", value: "cookie-value" })
+    expect(getGoAuth()).toEqual({ type: "legacy" })
   })
 })
 
@@ -361,13 +346,28 @@ describe("getGoAuthCached", () => {
 // ─── Canonical Bearer JSON API ────────────────────────────────────────────────
 
 describe("fetchGoQuota (canonical bearer API)", () => {
+  it("does not send a legacy browser cookie, even with a workspace configured", async () => {
+    process.env.OPENCODE_GO_AUTH_COOKIE = "auth=legacy-value"
+    process.env.OPENCODE_GO_WORKSPACE_ID = "old-workspace"
+
+    expect(await fetchGoQuota()).toBeNull()
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it("distinguishes no quota from a malformed payload", async () => {
+    process.env.OPENCODE_GO_API_KEY = "test-key"
+    fetchSpy.mockImplementation(async () => jsonResponse({ usage: { rolling: null, weekly: null, monthly: null } }))
+
+    expect(await fetchGoQuota()).toBeNull()
+  })
+
   it("requests the exact endpoint with Authorization/Accept and ignores the workspace", async () => {
     process.env.OPENCODE_GO_API_KEY = "test-key"
     // Deliberately unset to prove the canonical API needs no workspace id.
     expect(process.env.OPENCODE_GO_WORKSPACE_ID).toBeUndefined()
 
     fetchSpy.mockImplementation(async () =>
-      jsonResponse({ usage: { rolling: { percent: 10, resetsAt: null } } }),
+      jsonResponse({ usage: { rolling: { percent: 10, resetsAt: new Date(NOW).toISOString() } } }),
     )
 
     await fetchGoQuota()
@@ -463,7 +463,7 @@ describe("fetchGoQuota (canonical bearer API)", () => {
     })
   })
 
-  it("returns null when every window has percent above 100", async () => {
+  it("rejects when every window has percent above 100", async () => {
     process.env.OPENCODE_GO_API_KEY = "test-key"
     const iso = new Date(NOW + 60_000).toISOString()
 
@@ -477,10 +477,10 @@ describe("fetchGoQuota (canonical bearer API)", () => {
       }),
     )
 
-    expect(await fetchGoQuota()).toBeNull()
+    await expect(fetchGoQuota()).rejects.toThrow()
   })
 
-  it("drops windows whose resetsAt is missing, non-string, or unparseable", async () => {
+  it("rejects when every resetsAt is missing, non-string, or unparseable", async () => {
     process.env.OPENCODE_GO_API_KEY = "test-key"
     const iso = new Date(NOW + 60_000).toISOString()
 
@@ -494,7 +494,7 @@ describe("fetchGoQuota (canonical bearer API)", () => {
       }),
     )
 
-    expect(await fetchGoQuota()).toBeNull()
+    await expect(fetchGoQuota()).rejects.toThrow()
   })
 
   it("keeps a valid window while dropping a sibling with a malformed resetsAt", async () => {
@@ -613,27 +613,27 @@ describe("fetchGoQuota (canonical bearer API)", () => {
     expect(info?.weekly).toBeNull()
   })
 
-  it("returns null on a non-OK response", async () => {
+  it("rejects on a server error", async () => {
     process.env.OPENCODE_GO_API_KEY = "test-key"
 
     fetchSpy.mockImplementation(async () =>
       jsonResponse({ usage: { rolling: { percent: 50 } } }, { ok: false, status: 500 }),
     )
 
-    expect(await fetchGoQuota()).toBeNull()
+    await expect(fetchGoQuota()).rejects.toThrow()
   })
 
-  it("returns null when the usage object is missing", async () => {
+  it("rejects when the usage object is missing", async () => {
     process.env.OPENCODE_GO_API_KEY = "test-key"
 
     fetchSpy.mockImplementation(async () => jsonResponse({}))
-    expect(await fetchGoQuota()).toBeNull()
+    await expect(fetchGoQuota()).rejects.toThrow()
 
     fetchSpy.mockImplementation(async () => jsonResponse({ usage: "nope" }))
-    expect(await fetchGoQuota()).toBeNull()
+    await expect(fetchGoQuota()).rejects.toThrow()
   })
 
-  it("returns null when all windows are malformed", async () => {
+  it("rejects when all windows are malformed", async () => {
     process.env.OPENCODE_GO_API_KEY = "test-key"
 
     fetchSpy.mockImplementation(async () =>
@@ -646,10 +646,10 @@ describe("fetchGoQuota (canonical bearer API)", () => {
       }),
     )
 
-    expect(await fetchGoQuota()).toBeNull()
+    await expect(fetchGoQuota()).rejects.toThrow()
   })
 
-  it("returns null when the response body is not valid JSON", async () => {
+  it("rejects when the response body is not valid JSON", async () => {
     process.env.OPENCODE_GO_API_KEY = "test-key"
 
     fetchSpy.mockImplementation(async () => ({
@@ -661,330 +661,17 @@ describe("fetchGoQuota (canonical bearer API)", () => {
       text: async () => "not json",
     }))
 
-    expect(await fetchGoQuota()).toBeNull()
+    await expect(fetchGoQuota()).rejects.toThrow()
   })
 
-  it("returns null when the network request rejects", async () => {
+  it("rejects when the network request rejects", async () => {
     process.env.OPENCODE_GO_API_KEY = "test-key"
 
     fetchSpy.mockImplementation(async () => {
       throw new Error("network down")
     })
 
-    expect(await fetchGoQuota()).toBeNull()
-  })
-})
-
-// ─── Legacy cookie fallback ───────────────────────────────────────────────────
-
-describe("fetchGoQuota (legacy cookie fallback)", () => {
-  const LEGACY_HTML = `
-    <script>
-      rollingUsage:$R[0]={status:"ok",usagePercent:25,resetInSec:60};
-      weeklyUsage:$R[1]={status:"ok",usagePercent:0,resetInSec:120};
-      monthlyUsage:$R[2]={status:"ok",usagePercent:80,resetInSec:300};
-    </script>`
-
-  function useCookieAuth(cookie = "cookie-value") {
-    process.env.OPENCODE_GO_AUTH_COOKIE = cookie
-  }
-
-  it("returns null and does not fetch without OPENCODE_GO_WORKSPACE_ID", async () => {
-    useCookieAuth()
-
-    expect(await fetchGoQuota()).toBeNull()
-    expect(fetchSpy).not.toHaveBeenCalled()
-  })
-
-  it("wraps a value-only cookie as auth=... and parses the page", async () => {
-    useCookieAuth("abc123")
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () => htmlResponse(LEGACY_HTML))
-
-    const info = await fetchGoQuota()
-
-    expect(info).toEqual({
-      rolling: { usagePercent: 25, resetInSec: 60 },
-      weekly: { usagePercent: 0, resetInSec: 120 },
-      monthly: { usagePercent: 80, resetInSec: 300 },
-    })
-
-    const [url, init] = fetchSpy.mock.calls[0] as [string, any]
-    expect(url).toBe("https://opencode.ai/workspace/ws-1/go")
-    expect(init.headers.Cookie).toBe("auth=abc123")
-    expect(init.redirect).toBe("manual")
-  })
-
-  it("preserves a full Cookie header", async () => {
-    useCookieAuth("auth=xyz; theme=dark")
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () => htmlResponse(LEGACY_HTML))
-
-    await fetchGoQuota()
-
-    const [, init] = fetchSpy.mock.calls[0] as [string, any]
-    expect(init.headers.Cookie).toBe("auth=xyz; theme=dark")
-  })
-
-  it("preserves a value-only cookie containing base64 '=' padding", async () => {
-    useCookieAuth("dGVzdA==")
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () => htmlResponse(LEGACY_HTML))
-
-    await fetchGoQuota()
-
-    const [, init] = fetchSpy.mock.calls[0] as [string, any]
-    expect(init.headers.Cookie).toBe("auth=dGVzdA==")
-  })
-
-  it("preserves a single-pair auth= cookie header", async () => {
-    useCookieAuth("auth=xyz")
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () => htmlResponse(LEGACY_HTML))
-
-    await fetchGoQuota()
-
-    const [, init] = fetchSpy.mock.calls[0] as [string, any]
-    expect(init.headers.Cookie).toBe("auth=xyz")
-  })
-
-  it("preserves a multi-pair header whose first pair is session= (not auth=)", async () => {
-    useCookieAuth("session=abc; other=1")
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () => htmlResponse(LEGACY_HTML))
-
-    await fetchGoQuota()
-
-    const [, init] = fetchSpy.mock.calls[0] as [string, any]
-    expect(init.headers.Cookie).toBe("session=abc; other=1")
-  })
-
-  it("preserves a single-pair session= cookie header", async () => {
-    useCookieAuth("session=abc")
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () => htmlResponse(LEGACY_HTML))
-
-    await fetchGoQuota()
-
-    const [, init] = fetchSpy.mock.calls[0] as [string, any]
-    expect(init.headers.Cookie).toBe("session=abc")
-  })
-
-  it("recognizes common auth cookie names case-insensitively as a header", async () => {
-    useCookieAuth("SessionID=abc123")
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () => htmlResponse(LEGACY_HTML))
-
-    await fetchGoQuota()
-
-    const [, init] = fetchSpy.mock.calls[0] as [string, any]
-    expect(init.headers.Cookie).toBe("SessionID=abc123")
-  })
-
-  it("wraps an unrecognized single-pair cookie as auth=...", async () => {
-    useCookieAuth("foo=bar")
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () => htmlResponse(LEGACY_HTML))
-
-    await fetchGoQuota()
-
-    // `foo` is not a known auth/session cookie name, so the pair is treated as
-    // an opaque value and prefixed rather than preserved.
-    const [, init] = fetchSpy.mock.calls[0] as [string, any]
-    expect(init.headers.Cookie).toBe("auth=foo=bar")
-  })
-
-  it("returns null when the page redirects (login bounce)", async () => {
-    useCookieAuth()
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () => htmlResponse("", { ok: false, status: 302 }))
-
-    expect(await fetchGoQuota()).toBeNull()
-  })
-
-  it("returns null when the page looks like a login page", async () => {
-    useCookieAuth()
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () =>
-      htmlResponse("<html><title>Sign in to continue</title></html>"),
-    )
-
-    expect(await fetchGoQuota()).toBeNull()
-  })
-
-  it("returns null on a non-OK legacy response", async () => {
-    useCookieAuth()
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () => htmlResponse("server error", { ok: false, status: 500 }))
-
-    expect(await fetchGoQuota()).toBeNull()
-  })
-
-  it("drops a legacy window with a malformed usagePercent while keeping sibling windows", async () => {
-    useCookieAuth()
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () =>
-      htmlResponse(`
-        <script>
-          rollingUsage:$R[0]={status:"ok",usagePercent:"lots",resetInSec:60};
-          weeklyUsage:$R[1]={status:"ok",usagePercent:15,resetInSec:60};
-        </script>`),
-    )
-
-    const info = await fetchGoQuota()
-
-    expect(info?.rolling).toBeNull()
-    expect(info?.weekly).toEqual({ usagePercent: 15, resetInSec: 60 })
-  })
-
-  it("drops a legacy window with a missing resetInSec while keeping valid siblings", async () => {
-    useCookieAuth()
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () =>
-      htmlResponse(`
-        <script>
-          rollingUsage:$R[0]={status:"ok",usagePercent:10,resetInSec:60};
-          weeklyUsage:$R[1]={status:"ok",usagePercent:20};
-          monthlyUsage:$R[2]={status:"ok",usagePercent:30,resetInSec:120};
-        </script>`),
-    )
-
-    const info = await fetchGoQuota()
-
-    expect(info).toEqual({
-      rolling: { usagePercent: 10, resetInSec: 60 },
-      weekly: null,
-      monthly: { usagePercent: 30, resetInSec: 120 },
-    })
-  })
-
-  it("drops a legacy window with a non-numeric resetInSec while keeping valid siblings", async () => {
-    useCookieAuth()
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () =>
-      htmlResponse(`
-        <script>
-          rollingUsage:$R[0]={status:"ok",usagePercent:10,resetInSec:60};
-          weeklyUsage:$R[1]={status:"ok",usagePercent:20,resetInSec:"soon"};
-          monthlyUsage:$R[2]={status:"ok",usagePercent:30,resetInSec:120};
-        </script>`),
-    )
-
-    const info = await fetchGoQuota()
-
-    expect(info).toEqual({
-      rolling: { usagePercent: 10, resetInSec: 60 },
-      weekly: null,
-      monthly: { usagePercent: 30, resetInSec: 120 },
-    })
-  })
-
-  it("drops legacy windows with non-finite resetInSec values while keeping valid siblings", async () => {
-    useCookieAuth()
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () =>
-      htmlResponse(`
-        <script>
-          rollingUsage:$R[0]={status:"ok",usagePercent:10,resetInSec:60};
-          weeklyUsage:$R[1]={status:"ok",usagePercent:20,resetInSec:1e999};
-          monthlyUsage:$R[2]={status:"ok",usagePercent:30,resetInSec:-1e999};
-        </script>`),
-    )
-
-    const info = await fetchGoQuota()
-
-    expect(info).toEqual({
-      rolling: { usagePercent: 10, resetInSec: 60 },
-      weekly: null,
-      monthly: null,
-    })
-  })
-
-  it("drops a legacy window with a null resetInSec while keeping valid siblings", async () => {
-    useCookieAuth()
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () =>
-      htmlResponse(`
-        <script>
-          rollingUsage:$R[0]={status:"ok",usagePercent:10,resetInSec:60};
-          weeklyUsage:$R[1]={status:"ok",usagePercent:20,resetInSec:null};
-          monthlyUsage:$R[2]={status:"ok",usagePercent:30,resetInSec:120};
-        </script>`),
-    )
-
-    const info = await fetchGoQuota()
-
-    expect(info).toEqual({
-      rolling: { usagePercent: 10, resetInSec: 60 },
-      weekly: null,
-      monthly: { usagePercent: 30, resetInSec: 120 },
-    })
-  })
-
-  it("returns null when every legacy window has an invalid resetInSec", async () => {
-    useCookieAuth()
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () =>
-      htmlResponse(`
-        <script>
-          rollingUsage:$R[0]={status:"ok",usagePercent:10};
-          weeklyUsage:$R[1]={status:"ok",usagePercent:20,resetInSec:"soon"};
-          monthlyUsage:$R[2]={status:"ok",usagePercent:30,resetInSec:null};
-        </script>`),
-    )
-
-    expect(await fetchGoQuota()).toBeNull()
-  })
-
-  it("preserves a valid legacy resetInSec of 0 while dropping a malformed sibling", async () => {
-    useCookieAuth()
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () =>
-      htmlResponse(`
-        <script>
-          rollingUsage:$R[0]={status:"ok",usagePercent:5,resetInSec:0};
-          weeklyUsage:$R[1]={status:"ok",usagePercent:10,resetInSec:"nope"};
-          monthlyUsage:$R[2]={status:"ok",usagePercent:15,resetInSec:45};
-        </script>`),
-    )
-
-    const info = await fetchGoQuota()
-
-    expect(info).toEqual({
-      rolling: { usagePercent: 5, resetInSec: 0 },
-      weekly: null,
-      monthly: { usagePercent: 15, resetInSec: 45 },
-    })
-    expect(info?.rolling?.resetInSec).toBe(0)
-  })
-
-  it("rejects legacy windows with out-of-range percent or unknown status", async () => {
-    useCookieAuth()
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () =>
-      htmlResponse(`
-        <script>
-          rollingUsage:$R[0]={status:"ok",usagePercent:150,resetInSec:60};
-          weeklyUsage:$R[1]={status:"bogus",usagePercent:20,resetInSec:60};
-          monthlyUsage:$R[2]={status:"rate-limited",usagePercent:30,resetInSec:60};
-        </script>`),
-    )
-
-    const info = await fetchGoQuota()
-
-    expect(info).toEqual({
-      rolling: null,
-      weekly: null,
-      monthly: { usagePercent: 30, resetInSec: 60 },
-    })
-  })
-
-  it("returns null when the HTML contains no parseable quota", async () => {
-    useCookieAuth()
-    process.env.OPENCODE_GO_WORKSPACE_ID = "ws-1"
-    fetchSpy.mockImplementation(async () => htmlResponse(""))
-
-    expect(await fetchGoQuota()).toBeNull()
+    await expect(fetchGoQuota()).rejects.toThrow()
   })
 })
 

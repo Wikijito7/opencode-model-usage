@@ -25,7 +25,7 @@
 
 import { createSignal } from "./solid-runtime"
 import type { CopilotQuotaInfo, GoQuotaInfo } from "../types"
-import { clearGoAuthCache, fetchGoQuota, fetchQuotaInfo, getGoAuthCached } from "../quota"
+import { clearGoAuthCache, fetchGoQuota, fetchQuotaInfo, getGoAuthCached, GO_QUOTA_RELOGIN_HINT } from "../quota"
 import { log as logFn } from "../helpers/debug"
 
 const log = logFn
@@ -41,7 +41,7 @@ export const QUOTA_EVENT_MIN_INTERVAL_MS = 2 * 60 * 1000
  * so it must not pin the snapshot for the full TTL: keep the last good value
  * and retry shortly instead.
  */
-export const QUOTA_FAILURE_BACKOFF_MS = 30 * 1000
+const QUOTA_FAILURE_BACKOFF_MS = 30 * 1000
 
 export type ActiveQuotaKind = "copilot" | "go" | null
 
@@ -54,7 +54,7 @@ const [quotaError, setQuotaError] = createSignal<string | null>(null)
 const [goQuota, setGoQuota] = createSignal<GoQuotaInfo | null>(null)
 const [goQuotaLoading, setGoQuotaLoading] = createSignal(false)
 const [goQuotaError, setGoQuotaError] = createSignal<string | null>(null)
-const [goAuthAvailable, setGoAuthAvailable] = createSignal(getGoAuthCached() !== null)
+const [goAuthAvailable, setGoAuthAvailable] = createSignal(false)
 
 export {
   quotaInfo,
@@ -76,9 +76,14 @@ let lastGoFailureAt = 0
 
 let copilotInFlight: Promise<void> | null = null
 let goInFlight: Promise<void> | null = null
+let copilotToken = ""
+let goKey: string | undefined
+let copilotRevision = 0
+let goRevision = 0
 
 let activeKind: ActiveQuotaKind = null
 let refreshTimer: ReturnType<typeof setInterval> | null = null
+let retryTimer: ReturnType<typeof setTimeout> | null = null
 let retained = 0
 
 export interface RefreshOptions {
@@ -96,14 +101,25 @@ function stale(lastAt: number, options: RefreshOptions): boolean {
 }
 
 /**
- * True while a rejected fetch must suppress another attempt. `force` bypasses
- * the backoff just like it bypasses the TTL. A later successful (or
- * authoritative-null) fetch supersedes the failure, so it never lingers.
+ * After a failure, retry on the short backoff even if the previous snapshot
+ * would still be fresh (e.g. if a forced refresh failed inside its TTL).
  */
-function failureBackoffActive(lastAt: number, lastFailureAt: number, options: RefreshOptions): boolean {
-  if (options.force || lastFailureAt === 0) return false
-  if (lastAt >= lastFailureAt) return false
-  return Date.now() - lastFailureAt < QUOTA_FAILURE_BACKOFF_MS
+function shouldRefresh(lastAt: number, lastFailureAt: number, options: RefreshOptions): boolean {
+  if (options.force) return true
+  if (lastFailureAt !== 0) return Date.now() - lastFailureAt >= QUOTA_FAILURE_BACKOFF_MS
+  return stale(lastAt, options)
+}
+
+function scheduleRetry(): void {
+  if (retryTimer !== null) clearTimeout(retryTimer)
+  retryTimer = null
+  const failureAt = activeKind === "copilot" ? lastCopilotFailureAt : activeKind === "go" ? lastGoFailureAt : 0
+  if (!retained || !failureAt) return
+  retryTimer = setTimeout(() => {
+    retryTimer = null
+    if (activeKind === "copilot") void refreshCopilotQuota()
+    else if (activeKind === "go") void refreshGoQuota()
+  }, Math.max(0, failureAt + QUOTA_FAILURE_BACKOFF_MS - Date.now()))
 }
 
 /**
@@ -117,25 +133,32 @@ function failureBackoffActive(lastAt: number, lastFailureAt: number, options: Re
  *   within 30s instead of after a full TTL.
  */
 export function refreshCopilotQuota(options: RefreshOptions = {}): Promise<void> {
-  if (copilotInFlight) return copilotInFlight
-  if (failureBackoffActive(lastCopilotFetchAt, lastCopilotFailureAt, options)) return Promise.resolve()
-  if (!stale(lastCopilotFetchAt, options)) return Promise.resolve()
-
-  const token = process.env.GITHUB_TOKEN ?? ""
+  const token = process.env.GITHUB_TOKEN?.trim() ?? ""
+  if (token !== copilotToken) {
+    copilotToken = token
+    copilotRevision++
+    copilotInFlight = null
+    lastCopilotFetchAt = lastCopilotFailureAt = 0
+    setQuotaInfo(null)
+    scheduleRetry()
+  }
   if (!token) {
-    // No credentials: surface the warning, but keep any old snapshot.
     setQuotaError("No token provided (set GITHUB_TOKEN)")
-    if (!quotaInfo()) setQuotaLoading(false)
+    setQuotaLoading(false)
     return Promise.resolve()
   }
+  if (copilotInFlight) return copilotInFlight
+  if (!shouldRefresh(lastCopilotFetchAt, lastCopilotFailureAt, options)) return Promise.resolve()
 
   // Only show the loading state when there is nothing cached to show (SWR).
   if (!quotaInfo()) setQuotaLoading(true)
   setQuotaError(null)
 
+  const revision = copilotRevision
   const promise = (async () => {
     try {
       const info = await fetchQuotaInfo(token)
+      if (revision !== copilotRevision) return
       lastCopilotFetchAt = Date.now()
       lastCopilotFailureAt = 0
       setQuotaInfo(info)
@@ -143,13 +166,17 @@ export function refreshCopilotQuota(options: RefreshOptions = {}): Promise<void>
         setQuotaError("Unable to fetch quota")
         log("quota-store: Copilot quota unavailable")
       }
-    } catch (err) {
+    } catch {
+      if (revision !== copilotRevision) return
       lastCopilotFailureAt = Date.now()
       setQuotaError("Unable to fetch quota")
-      log("quota-store: Copilot quota error:", String(err))
+      log("quota-store: Copilot quota refresh failed")
     } finally {
-      setQuotaLoading(false)
-      copilotInFlight = null
+      if (revision === copilotRevision) {
+        setQuotaLoading(false)
+        copilotInFlight = null
+        scheduleRetry()
+      }
     }
   })()
 
@@ -165,26 +192,35 @@ export function refreshCopilotQuota(options: RefreshOptions = {}): Promise<void>
  * only the short failure backoff.
  */
 export function refreshGoQuota(options: RefreshOptions = {}): Promise<void> {
-  if (goInFlight) return goInFlight
-  if (failureBackoffActive(lastGoFetchAt, lastGoFailureAt, options)) return Promise.resolve()
-  if (!stale(lastGoFetchAt, options)) return Promise.resolve()
-
   // Re-read credentials through the memoized accessor so a credential setup
   // performed after the TUI started is picked up.
-  const auth = getGoAuthCached()
-  setGoAuthAvailable(auth !== null)
-  if (!auth) {
-    setGoQuotaError("No Go credentials configured")
-    if (!goQuota()) setGoQuotaLoading(false)
+  const auth = getGoAuthCached(options.force)
+  const key = auth?.type === "bearer" ? auth.value : undefined
+  setGoAuthAvailable(key !== undefined)
+  if (key !== goKey) {
+    goKey = key
+    goRevision++
+    goInFlight = null
+    lastGoFetchAt = lastGoFailureAt = 0
+    setGoQuota(null)
+    scheduleRetry()
+  }
+  if (auth?.type !== "bearer") {
+    setGoQuotaError(auth?.type === "legacy" ? GO_QUOTA_RELOGIN_HINT : "No Go credentials configured")
+    setGoQuotaLoading(false)
     return Promise.resolve()
   }
+  if (goInFlight) return goInFlight
+  if (!shouldRefresh(lastGoFetchAt, lastGoFailureAt, options)) return Promise.resolve()
 
   if (!goQuota()) setGoQuotaLoading(true)
   setGoQuotaError(null)
 
+  const revision = goRevision
   const promise = (async () => {
     try {
-      const info = await fetchGoQuota()
+      const info = await fetchGoQuota(auth)
+      if (revision !== goRevision) return
       lastGoFetchAt = Date.now()
       lastGoFailureAt = 0
       setGoQuota(info)
@@ -192,13 +228,17 @@ export function refreshGoQuota(options: RefreshOptions = {}): Promise<void> {
         setGoQuotaError("Unable to fetch Go quota")
         log("quota-store: Go quota unavailable")
       }
-    } catch (err) {
+    } catch {
+      if (revision !== goRevision) return
       lastGoFailureAt = Date.now()
       setGoQuotaError("Unable to fetch Go quota")
-      log("quota-store: Go quota error:", String(err))
+      log("quota-store: Go quota refresh failed")
     } finally {
-      setGoQuotaLoading(false)
-      goInFlight = null
+      if (revision === goRevision) {
+        setGoQuotaLoading(false)
+        goInFlight = null
+        scheduleRetry()
+      }
     }
   })()
 
@@ -232,6 +272,7 @@ export function setActiveQuotaKind(kind: ActiveQuotaKind): void {
   activeKind = kind
   if (kind === "copilot") void refreshCopilotQuota()
   else if (kind === "go") void refreshGoQuota()
+  scheduleRetry()
 }
 
 export function getActiveQuotaKind(): ActiveQuotaKind {
@@ -246,10 +287,11 @@ export function retainQuotaRefresh(): () => void {
   retained++
   if (refreshTimer === null) {
     refreshTimer = setInterval(() => {
-      if (activeKind === "copilot") void refreshCopilotQuota({ force: true })
-      else if (activeKind === "go") void refreshGoQuota({ force: true })
+      if (activeKind === "copilot") void refreshCopilotQuota({ force: lastCopilotFailureAt === 0 })
+      else if (activeKind === "go") void refreshGoQuota({ force: lastGoFailureAt === 0 })
     }, QUOTA_REFRESH_MS)
   }
+  scheduleRetry()
 
   let released = false
   return () => {
@@ -259,6 +301,7 @@ export function retainQuotaRefresh(): () => void {
     if (retained === 0 && refreshTimer !== null) {
       clearInterval(refreshTimer)
       refreshTimer = null
+      scheduleRetry()
     }
   }
 }
@@ -268,6 +311,10 @@ export function retainQuotaRefresh(): () => void {
  * tests; the live sidebar never needs it.
  */
 export function resetQuotaStore(): void {
+  copilotRevision++
+  goRevision++
+  copilotToken = ""
+  goKey = undefined
   setQuotaInfo(null)
   setQuotaLoading(false)
   setQuotaError(null)
@@ -281,6 +328,7 @@ export function resetQuotaStore(): void {
   copilotInFlight = null
   goInFlight = null
   activeKind = null
+  scheduleRetry()
   clearGoAuthCache()
-  setGoAuthAvailable(getGoAuthCached() !== null)
+  setGoAuthAvailable(false)
 }

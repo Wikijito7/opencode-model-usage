@@ -39,6 +39,7 @@ beforeAll(() => {
 
 let now = 1_700_000_000_000
 let nowSpy: ReturnType<typeof spyOn>
+let previousGitHubToken: string | undefined
 const releases: Array<() => void> = []
 
 function resetMockState() {
@@ -48,9 +49,9 @@ function resetMockState() {
 }
 
 beforeEach(() => {
+  previousGitHubToken = process.env.GITHUB_TOKEN
   resetMockState()
   quotaState.intercept = true
-  // resetQuotaStore itself calls getGoAuthCached; zero the counters after it.
   store.resetQuotaStore()
   quotaState.copilotCalls = 0
   quotaState.goCalls = 0
@@ -62,7 +63,8 @@ afterEach(() => {
   store.resetQuotaStore()
   quotaState.intercept = false
   nowSpy.mockRestore()
-  delete process.env.GITHUB_TOKEN
+  if (previousGitHubToken === undefined) delete process.env.GITHUB_TOKEN
+  else process.env.GITHUB_TOKEN = previousGitHubToken
 })
 
 // ─── constants ────────────────────────────────────────────────────────────────
@@ -161,7 +163,7 @@ describe("refreshCopilotQuota TTL", () => {
     expect(store.quotaInfo()).toEqual(COPILOT)
   })
 
-  it("reports a missing token without fetching and keeps a cached snapshot", async () => {
+  it("reports removal of the token and clears the previous account's snapshot", async () => {
     quotaState.copilotImpl = async () => COPILOT
     await store.refreshCopilotQuota()
     now += store.QUOTA_REFRESH_MS
@@ -170,15 +172,81 @@ describe("refreshCopilotQuota TTL", () => {
     await store.refreshCopilotQuota()
 
     expect(quotaState.copilotCalls).toBe(1)
-    expect(store.quotaInfo()).toEqual(COPILOT)
+    expect(store.quotaInfo()).toBeNull()
     expect(store.quotaError()).toContain("No token provided")
     expect(store.quotaLoading()).toBe(false)
+  })
+
+  it("ignores an old in-flight response when the token changes", async () => {
+    let resolveOld!: (info: CopilotQuotaInfo) => void
+    quotaState.copilotImpl = () => new Promise((resolve) => { resolveOld = resolve })
+    const old = store.refreshCopilotQuota()
+
+    process.env.GITHUB_TOKEN = "replacement-token"
+    const replacement = { ...COPILOT, remaining: 40 }
+    quotaState.copilotImpl = async () => replacement
+    await store.refreshCopilotQuota()
+    resolveOld(COPILOT)
+    await old
+
+    expect(quotaState.copilotCalls).toBe(2)
+    expect(store.quotaInfo()).toEqual(replacement)
+  })
+
+  it("retries a real HTTP failure after the short backoff even inside the TTL", async () => {
+    quotaState.intercept = false
+    const goodResponse = () => Response.json({
+      quota_snapshots: { premium_interactions: { remaining: 82, entitlement: 100, percent_remaining: 82 } },
+    })
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(async () => goodResponse())
+    const retries: Array<{ run: () => void; delay: number }> = []
+    const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, delay: number) => {
+      retries.push({ run, delay })
+      return retries.length
+    }) as typeof setTimeout)
+    const clearSpy = spyOn(globalThis, "clearTimeout").mockImplementation(() => {})
+    const release = store.retainQuotaRefresh()
+    try {
+      store.setActiveQuotaKind("copilot")
+      await store.refreshCopilotQuota()
+      expect(store.quotaInfo()).toEqual(COPILOT)
+
+      fetchSpy.mockImplementation(async () => new Response(null, { status: 503 }))
+      await store.refreshCopilotQuota({ force: true })
+      expect(store.quotaInfo()).toEqual(COPILOT)
+      expect(retries.at(-1)?.delay).toBe(30_000)
+
+      now += 29_999
+      await store.refreshCopilotQuota()
+      expect(fetchSpy).toHaveBeenCalledTimes(2)
+      now += 1
+      fetchSpy.mockImplementation(async () => goodResponse())
+      retries.at(-1)?.run()
+      await store.refreshCopilotQuota()
+      expect(fetchSpy).toHaveBeenCalledTimes(3)
+      expect(store.quotaError()).toBeNull()
+    } finally {
+      release()
+      clearSpy.mockRestore()
+      timerSpy.mockRestore()
+      fetchSpy.mockRestore()
+    }
   })
 })
 
 // ─── Go quota ────────────────────────────────────────────────────────────────
 
 describe("refreshGoQuota", () => {
+  it("shows a re-login hint without fetching for legacy credentials", async () => {
+    quotaState.goAuth = { type: "legacy" }
+
+    await store.refreshGoQuota()
+
+    expect(quotaState.goCalls).toBe(0)
+    expect(store.goAuthAvailable()).toBe(false)
+    expect(store.goQuotaError()).toContain("re-login")
+  })
+
   it("does not fetch without credentials and reports the reason", async () => {
     quotaState.goAuth = null
 

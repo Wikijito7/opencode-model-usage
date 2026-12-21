@@ -1,5 +1,8 @@
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs"
-import { homedir } from "node:os"
+import { randomUUID } from "node:crypto"
+import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { isDefaultHostDatabase, legacyModelUsageDir, modelUsageProfileCacheDir, resolveHostDatabasePath } from "./helpers/paths"
+import { log } from "./helpers/debug"
 import type { ModelUsage } from "./types"
 export { MS_PER_DAY } from "./helpers/dates"
 
@@ -47,8 +50,8 @@ export interface UsageCache {
 
 // ─── Module-private state ────────────────────────────────────────────────────
 
-const CACHE_DIR = `${homedir()}/.config/opencode/plugins/model-usage`
-const CACHE_FILE = `${CACHE_DIR}/.usage-cache.json`
+const CACHE_NAME = ".usage-cache.json"
+let cacheFile: string | undefined
 
 let usageCache: UsageCache = { version: CACHE_VERSION, months: {}, earliestTs: null }
 
@@ -62,41 +65,48 @@ let cacheLoaded = false
 
 // ─── Private helpers ─────────────────────────────────────────────────────────
 
-function ensureCacheDir() {
-  try { mkdirSync(CACHE_DIR, { recursive: true }) } catch { /* ignore */ }
-}
-
 function loadDiskCache() {
-  ensureCacheDir()
+  const file = (cacheFile ??= join(modelUsageProfileCacheDir(), CACHE_NAME))
   try {
-    if (existsSync(CACHE_FILE)) {
-      const raw = readFileSync(CACHE_FILE, "utf-8")
+    // The old file has no database identity. Only the original default database
+    // may use it, and the watched plugin directory remains read-only.
+    const source = existsSync(file) || !isDefaultHostDatabase(resolveHostDatabasePath())
+      ? file : join(legacyModelUsageDir(), CACHE_NAME)
+    if (existsSync(source)) {
+      const raw = readFileSync(source, "utf-8")
       const data = JSON.parse(raw)
+      let migrated = source !== file
       if (data.version === CACHE_VERSION && data.months) {
         usageCache = { ...data, earliestTs: typeof data.earliestTs === "number" ? data.earliestTs : null } as UsageCache
       } else if (data.version === 5 && data.months) {
         usageCache = migrateV5Cache(data)
-        saveDiskCache() // persist migration immediately
+        migrated = true
       } else if (data.version === 4 && data.months) {
         usageCache = migrateV4Cache(data)
-        saveDiskCache() // persist migration immediately
+        migrated = true
       } else if (data.version === 3 && data.months) {
         usageCache = migrateV3Cache(data)
-        saveDiskCache() // persist migration immediately
+        migrated = true
       } else if (data.version === 2 && data.months) {
         usageCache = migrateV2Cache(data)
-        saveDiskCache() // persist migration immediately
-      }
-      // else: unknown version — start fresh
+        migrated = true
+      } else return // Unknown version: leave it alone until there's new data.
+      if (migrated) saveDiskCache()
     }
-  } catch { /* ignore */ }
+  } catch { log("Could not load the usage cache") }
 }
 
 function saveDiskCache() {
-  ensureCacheDir()
+  if (!cacheFile) return
+  const tmp = `${cacheFile}.${randomUUID()}.tmp`
   try {
-    writeFileSync(CACHE_FILE, JSON.stringify(usageCache, null, 2))
-  } catch { /* ignore */ }
+    mkdirSync(dirname(cacheFile), { recursive: true })
+    writeFileSync(tmp, JSON.stringify(usageCache, null, 2), { flag: "wx", mode: 0o600 })
+    renameSync(tmp, cacheFile)
+  } catch {
+    try { unlinkSync(tmp) } catch { /* file may not have been created */ }
+    log("Could not save the usage cache")
+  }
 }
 
 /** Load the on-disk cache once, on first use rather than at import time. */

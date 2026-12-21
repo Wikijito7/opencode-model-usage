@@ -19,11 +19,11 @@
  */
 
 import { closeSync, openSync, readSync, statSync } from "node:fs"
-import { homedir } from "node:os"
+import { resolveHostDatabasePath } from "../helpers/paths"
 import { Database } from "bun:sqlite"
 
 /** Default OpenCode SQLite database path (historical usage fallback). */
-export const SQLITE_DB_PATH = `${homedir()}/.local/share/opencode/opencode.db`
+export const SQLITE_DB_PATH = resolveHostDatabasePath()
 
 /** SQLite file magic: every valid database starts with these 16 bytes. */
 const SQLITE_MAGIC = "SQLite format 3\u0000"

@@ -14,12 +14,13 @@
 
 import { mock } from "bun:test"
 import { join } from "node:path"
+import type { GoAuth } from "@model-usage/quota"
 
 export interface QuotaMockState {
   intercept: boolean
   copilotImpl: () => Promise<unknown>
   goImpl: () => Promise<unknown>
-  goAuth: { type: "bearer" | "cookie"; value: string } | null
+  goAuth: GoAuth | null
   copilotCalls: number
   goCalls: number
 }
@@ -70,9 +71,9 @@ export function installQuotaMock() {
         quotaState.copilotCalls++
         return quotaState.copilotImpl()
       },
-      fetchGoQuota: async () => {
+      fetchGoQuota: async (auth?: GoAuth | null) => {
         if (!quotaState.intercept) {
-          return (real.fetchGoQuota as () => Promise<unknown>)()
+          return (real.fetchGoQuota as (auth?: GoAuth | null) => Promise<unknown>)(auth)
         }
         quotaState.goCalls++
         return quotaState.goImpl()

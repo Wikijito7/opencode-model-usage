@@ -3,7 +3,7 @@ import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { AssistantMessage, Message, EventMessageUpdated, EventSessionCompacted, EventSessionCreated } from "@opencode-ai/sdk/v2"
 import { createSignal, createEffect, createMemo, onCleanup } from "solid-js"
 import type { CopilotQuotaInfo, GoQuotaBar, GoQuotaInfo } from "./types"
-import { log as logFn, DEBUG, logPath } from "./helpers/debug"
+import { log as logFn, DEBUG } from "./helpers/debug"
 import { isCopilotModel, isOpencodeGoModel, resolveActiveModel, buildUsageHeaderLabel, type ActiveModelInfo } from "./helpers/model"
 import {
   buildProgressBar,
@@ -18,9 +18,8 @@ import {
 import { splitCost } from "./helpers/cost"
 import { projectBurnRate, MIN_ELAPSED_DAYS } from "./helpers/projection"
 import { getDaysInMonth, getDayOfMonth, getMonthEndLabel } from "./helpers/dates"
-import { appendFileSync } from "node:fs"
 import { createLoadGuard } from "./wlib/src/core/reload"
-import { fetchQuotaInfo, fetchGoQuota, getGoAuth, withGuard } from "./quota"
+import { fetchQuotaInfo, fetchGoQuota, getGoAuthCached, GO_QUOTA_RELOGIN_HINT, withGuard } from "./quota"
 import { resolveThemeColors } from "./wlib/src/core/theme"
 import type { ThemeColorValue } from "./wlib/src/core/theme"
 import { PLUGIN_VERSION } from "./version"
@@ -150,7 +149,7 @@ function useTokenTracking(props: { api: TuiPluginApi; sessionID: string }) {
         }
       }
       if (DEBUG && itemLogLines.length > 0) {
-        try { appendFileSync(logPath, itemLogLines.join("\n") + "\n") } catch { /* ignore */ }
+        log(itemLogLines.join("\n"))
       }
     } catch (err) {
       log("loadSessionTokens error:", String(err))
@@ -231,6 +230,8 @@ function useQuotaFetching(props: { api: TuiPluginApi; sessionID: string; githubT
       const info = await fetchQuotaInfo(props.githubToken)
       log("fetchQuota: got info:", JSON.stringify(info))
       setQuotaInfo(info)
+    } catch {
+      log("fetchQuota: refresh failed")
     } finally {
       setQuotaLoading(false)
     }
@@ -241,6 +242,8 @@ function useQuotaFetching(props: { api: TuiPluginApi; sessionID: string; githubT
     try {
       const info = await fetchGoQuota()
       setGoQuota(info)
+    } catch {
+      log("fetchGoQuota: refresh failed")
     } finally {
       setGoQuotaLoading(false)
     }
@@ -325,7 +328,7 @@ function UsageSidebar(props: { api: TuiPluginApi; session_id: string }) {
   const githubToken = process.env.GITHUB_TOKEN ?? ""
   const hasToken = !!githubToken
   // Whether any Go credential source is available (env key, auth.json, or legacy cookie).
-  const hasGoAuth = getGoAuth() !== null
+  const goAuth = getGoAuthCached()
 
   const [activeModel, setActiveModel] = createSignal<string | null>(null)
 
@@ -604,10 +607,9 @@ function UsageSidebar(props: { api: TuiPluginApi; session_id: string }) {
               ) : (
                 <box flexDirection="column" gap={0}>
                   <text fg="#888888">
-                    {hasGoAuth ? "Unable to fetch Go quota" : "No Go credentials configured"}
+                    {goAuth?.type === "legacy" ? GO_QUOTA_RELOGIN_HINT : goAuth ? "Unable to fetch Go quota" : "No Go credentials configured"}
                   </text>
-                  <text fg={muted}>Set OPENCODE_GO_API_KEY (or run opencode auth)</text>
-                  <text fg={muted}>Legacy: OPENCODE_GO_AUTH_COOKIE + OPENCODE_GO_WORKSPACE_ID</text>
+                  {goAuth?.type !== "legacy" ? <text fg={muted}>Set OPENCODE_GO_API_KEY (or run opencode auth login)</text> : null}
                 </box>
               )}
             </>
