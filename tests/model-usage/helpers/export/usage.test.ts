@@ -958,6 +958,22 @@ function makeUsage(
 }
 
 describe("buildExportData", () => {
+  it("exports v2 model and period totals on the sidebar's basis", () => {
+    const models = [makeModel({
+      totalInput: 100, totalOutput: 50, totalCacheRead: 300, totalCacheWrite: 20, totalReasoning: 10, totalCost: 0,
+    })]
+    const usage = makeUsage(models, 100, 50, 0, 300, 20, 10)
+    const result = buildExportData({
+      usage, sortedModels: models, period: PERIOD, sortKey: TOKENS, projection: null, periodStats: null, trends: null,
+      v2TokenBasis: true,
+    })
+
+    expect(result.totalTokens).toBe(180)
+    expect(result.rows[0]).toMatchObject({ totalTokens: 180, cacheRead: 300, sharePct: 100 })
+    expect(buildText(result)).toContain("reported $0")
+    expect(buildMarkdown(result)).toContain("reported $0")
+  })
+
   it("maps provider/model/input/output/totalTokens/cost for each model", () => {
     const models: ModelUsage[] = [
       makeModel({

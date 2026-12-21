@@ -1022,6 +1022,17 @@ describe("buildHierarchy edge cases", () => {
     }
   }
 
+  it("uses the v2 token basis for both cached days and live trend rows", () => {
+    const july = Date.UTC(2026, 6, 1)
+    const day = Date.UTC(2026, 6, 15)
+    const cached = makeCachedMonth(july, [{ ...makeCachedDay(day, 100, 50), cacheReadTokens: 300, cacheWriteTokens: 20, reasoningTokens: 10 }])
+    const live = [{ day_start: day, input_tokens: 100, output_tokens: 50, cache_read_tokens: 300, cache_write_tokens: 20, reasoning_tokens: 10, cost: 0 }]
+    const opts = { v2TokenBasis: true }
+
+    expect(computeTrendSeries("day", NOW, (ms) => ms === july ? cached : undefined, () => [], opts).values[0]).toBe(180)
+    expect(computeTrendSeries("day", NOW, () => undefined, (ms) => ms === july ? live : [], opts).values[0]).toBe(180)
+  })
+
   it('gran "day" produces exactly 30 zero-filled entries', () => {
     const result = computeTrendSeries("day", NOW, () => undefined, () => [])
     expect(result.values).toHaveLength(30)

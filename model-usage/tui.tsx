@@ -51,7 +51,7 @@ export default Plugin.define({
       render: (props) => <LedgerSidebar context={context} host={host} session_id={props.sessionID} client={client} />,
     })
 
-    registerUsageCommand(context, host)
+    registerUsageCommand(context, host, client)
     registerAnalyzeCommand(context, host)
 
     return () => {
