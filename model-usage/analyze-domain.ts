@@ -135,7 +135,7 @@ export interface AnalysisData {
 
 // ── Tier 3: system snapshot from server plugin ──────────────────────────────
 export function loadSystemSnapshot(sessionID: string): SystemSnapshot | null {
-  return readSessionSnapshots(sessionID).system
+  return readSessionSnapshots(sessionID).system ?? null
 }
 
 // ── Final system override (persona-injector sidecar) ─────────────────────────
@@ -155,7 +155,7 @@ export function loadFinalSystemOverride(sessionID: string): string | null {
 }
 
 export function loadToolDefsSnapshot(sessionID: string): ToolDefSnapshot | null {
-  return readSessionSnapshots(sessionID).tools
+  return readSessionSnapshots(sessionID).tools ?? null
 }
 
 // ── Tier 1: V2 baseline DB ──────────────────────────────────────────────────
