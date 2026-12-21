@@ -55,16 +55,6 @@ export function splitCost(
   }
 }
 
-export function getCacheReadPrice(modelId: string, provider: readonly ProviderLike[]): number {
-  for (const p of provider) {
-    const model = p.models?.[modelId]
-    if (model?.cost) {
-      return model.cost.cache?.read ?? 0
-    }
-  }
-  return 0
-}
-
 /**
  * Calculates the cache hit rate percentage.
  * Returns null when both inputs are 0 to avoid division by zero.

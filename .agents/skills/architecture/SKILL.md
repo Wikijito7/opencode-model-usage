@@ -24,11 +24,11 @@ description: "CRITICAL: Load when adding, moving, or refactoring code in this re
 | v2 TUI entry | `model-usage/tui.tsx` | `Plugin.define` + `createV2Host`; slots + commands |
 | v2 TUI dialogs | `model-usage/v2/{analyze,usage}.tsx` | presentation only; no business logic |
 | v2 sidebar | `model-usage/v2/sidebar.tsx` | presentation only |
-| v2 data strategy | `model-usage/v2/{backend,message-adapter,sidebar-domain}.ts` | pure helpers, fully testable |
+| v2 data strategy | `model-usage/v2/{host-usage,usage-ledger*,ledger-history,session-analysis*,message-adapter}.ts` | host SQL reads only; usage-ledger worker owns plugin DB writes; session-analysis worker owns full-transcript reads |
 | v1 (deprecated) | `model-usage.tsx`, `model-usage/{analyze,usage,sidebar}.tsx` | transition only; v1 adapter; the v1 server shares the root `model-usage-server.ts` |
 | Pure domain | `model-usage/{analyze,usage}-domain.ts` | pure functions, fully testable |
 | Pure helpers | `model-usage/helpers/*.ts` | pure utilities, fully testable |
-| Data layer | `model-usage/{db,cache,quota}.ts` | sqlite / JSON cache / quota fetch. OpenCode DB is opened `readonly: true` on every path — **never** write or create/modify indexes |
+| Data layer | `model-usage/{db,cache,quota}.ts`, `helpers/snapshot-store.ts` | OpenCode DB is opened `readonly: true` — **never** write or create/modify indexes. Only plugin-owned `usage.db` and `snapshots.db` under the cache directory are writable. |
 | Shared code | `model-usage/wlib/` (submodule) | ALL cross-cutting helpers live here — never duplicate |
 
 ## Home-relative paths (environment)
@@ -52,7 +52,8 @@ access; absolute paths, symlinks, and shared mounts still reach v1 files.
 
 - **Pure modules** (`helpers/*`, `*-domain.ts`, `v2/*-domain.ts`, `v2/*-adapter.ts`, `v2/backend.ts`) must not import `@opencode/plugin`, `@opencode/plugin/tui`, `solid-js`, or the plugin API — that's what makes them testable with `bun:test`.
 - **Solid-dependent modules must be `.tsx`**: under OpenCode 2.0.27's local plugin loader, the Solid/OpenTUI runtime transform is applied **only** to `.tsx`/`.jsx`. So any plugin-local module that returns JSX or uses Solid/OpenTUI runtime APIs (`createRoot`, `createEffect`, signals, components) and relies on that rewrite must use `.tsx` (e.g. `v2/{analyze,usage}.tsx`, `v2/sidebar.tsx`, wlib `ui/owned-instance.tsx`); the same code in a `.ts` file silently fails to transform. Pure `.ts` helpers and type-only imports (`import type { JSX } from "solid-js"`) stay `.ts`. This is a property of this host's loader, not a blanket rule that every Solid runtime import in every environment requires `.tsx`.
-- **Usage DB is schema-aware and read-only**: `db.ts` detects v1 (`message`/`session`), v2 (`session_message`/`session_v2`), or hybrid databases. Source selection is **per table family and independent**: the message-table family and the session-table family are each ordered by their own newer `MAX(time_created)` (ties prefer v2), and each reads its newer table first, falling back to the older one only when the newer has no rows in the window (never summing both, never a row-level merge; the two family choices are not coupled). Tradeoff: in a partially migrated DB older-generation rows for a window are omitted whenever the newer source has any matching rows. Every path opens `readonly: true` and issues only `SELECT`s.
+- **Usage DB is schema-aware and read-only**: legacy `db.ts` direct queries choose one source per table family; the v2 history ledger reads v1 and v2 messages and deduplicates by ID, preferring v2. Keep the two existing data contracts separate while v1 is supported. All host database queries are read-only.
+- **One display formula**: use `helpers/usage-accounting.ts` for v2 usage totals. Measured ledger usage, native cumulative session usage and analyzed context estimates have different scopes; label each rather than trying to make unlike datasets reconcile.
 - **Domain before UI**: put logic in `analyze-domain.ts` / `usage-domain.ts` / `helpers/*` / `v2/*-domain.ts`, then have the `.tsx` files call it. No logic in dialogs.
 - **Host generation is exclusive**: v2 modules use only the v2 adapter/APIs; v1 modules use only the v1 adapter/APIs. Never mix them in one adapter.
 - **System prompt handling** is split by design: the server captures the pre-injection system; the wlib sidecar (`wlib/src/core/system`) holds the final system written by persona-injector; `analyze-domain.ts` prefers the override at analyze time (`loadFinalSystemOverride`).

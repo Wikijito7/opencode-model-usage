@@ -44,7 +44,7 @@ bun test
 - **Fragments tests**: cover the persona boundaries — 2 blank lines, 1 blank line + marker/preamble, and 0 blank lines (preamble terminates the section). Keep the legacy `jungle-mode/` marker tests.
 - **Domain tests**: reuse the `makeUserMessage` / `makeAssistantMessage` helpers from `analyze-domain.test.ts` for message streams.
 - **Schema-aware DB tests**: `db.test.ts` must cover v1 (`message`/`session`), v2 (`session_message`/`session_v2`), and hybrid databases — including that hybrid selects each table family **independently** by its own newer `MAX(time_created)` (message family and session family may resolve to different generations), reads the newer table first in each family, and falls back to the older table only when the newer has no rows in the selected window (never sums both, never a row-level merge) — and that unsupported schemas return empty results instead of throwing.
-- **wlib Solid-dependent tests**: `owned-instance.test.ts` and `export-controller.test.ts` virtualize `solid-js` (a tiny owner/effect model) and exercise the real controllers; `instance.test.ts` covers the pure `core/instance` slot without Solid.
+- **wlib Solid-dependent tests**: `test/ui-isolation.test.ts` runs the owned-instance and export-controller suites in separate Bun processes. Their virtual `solid-js` modules must not leak into each other or the plugin tests. `instance.test.ts` covers the pure `core/instance` slot without Solid.
 
 ## Reporting
 

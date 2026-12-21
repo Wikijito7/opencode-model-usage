@@ -30,7 +30,7 @@ export function buildProgressBar(percentage: number, width: number = 20): string
 /** Stable legacy status colors used when the host palette omits semantic tokens. */
 export const DEFAULT_USAGE_SUCCESS_COLOR = "#22c55e"
 export const DEFAULT_USAGE_WARNING_COLOR = "#eab308"
-export const DEFAULT_USAGE_DANGER_COLOR = "#ef4444"
+const DEFAULT_USAGE_DANGER_COLOR = "#ef4444"
 
 /** First percentage considered warning (exclusive, matching the v1 business rule). */
 export const USAGE_WARNING_THRESHOLD = 75

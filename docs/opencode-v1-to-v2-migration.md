@@ -1,25 +1,8 @@
 # OpenCode v1 → v2 Migration Guide (cross-repository)
 
-> **Status: the v2 migration baseline is committed locally on branch `v2`
-> (HEAD `97baa06`, which includes the reviewer-driven fixes, the schema-aware
-> `/usage` SQLite fix (v1/v2/hybrid detection), their tests, and the wlib pin at
-> `f95b73e`).** On top of HEAD the wlib submodule
-> bump to `5cab3e1` (with the pin references that follow it) is **staged**,
-> while the stable-owner integration (the export controller held in a lazy wlib
-> `createOwnedInstance`) and the accompanying skill/migration refinements are
-> **unstaged working-tree changes** on branch `v2`; none of it is committed or
-> approved yet.
-> Nothing has been pushed or opened as a PR for `opencode-model-usage` yet, and
-> final review/QA approval is **pending**.
-> **Deployment is in place in the shared normal root:** the dual-compatible
-> `model-usage` and `persona-injector` trees are synced into
-> `~/.config/opencode/plugins` (the one normal root both generations discover),
-> with v1 `tui.json` keeping the loose `.tsx` entries and v2 `cli.json` pointing
-> at the plugin **directories** (`./plugins/model-usage`,
-> `./plugins/persona-injector`). Tests and parse checks passed, and the user has
-> confirmed the normal-root runtime test works. No isolated `$V2_HOME` was used
-> (it remains optional, for data separation only). The push/PR and review/QA
-> steps in §8 remain outstanding.
+> This is the cross-repository migration reference, not a deployment log.
+> For the current Model Usage behavior see the [README](../README.md); for
+> installation and sync instructions see the [deploy skill](../.agents/skills/deploy/SKILL.md).
 
 This document is the cross-repository plan for porting the Wokis OpenCode
 plugins from the OpenCode **v1** plugin API to OpenCode **v2**. It is the shared
@@ -29,19 +12,17 @@ reference for the three migration issues and for the consuming repositories.
 
 ## 1. Target and coexistence policy
 
-- **Target host:** OpenCode **2.0.27**.
-  Local reference checkout:
-  `/Users/cristianpc/.local/share/opencode/repos/github.com/anomalyco/opencode`
-  (tracks the `dev` branch; at audit time `package.json` → `"version": "2.0.31"`,
-  ahead of the 2.0.27 target). The v2 API claims below were confirmed on 2.0.27
-  and re-checked unchanged on the current checkout.
+- **Target host:** OpenCode **2.0.27 or later**. The API comparisons below use
+  the 2.0.27 release as their reference. Model Usage was smoke-tested on 2.3.2.
 - **v1 and v2 coexist as separate executables:** `opencode` (v1) and
   `opencode2` (v2). They can be installed side by side, but **a plugin
   implementation cannot be shared**: v1 plugins do not work in v2. A plugin must
   be ported (source: migration issue #4, “Additional context”).
 - **Policy:** each repository ships a **v2 implementation as the only supported
   path going forward**, plus a **deprecated v1 adapter** for a transition
-  period. Do **not** mix v1 and v2 host APIs inside the same runtime adapter.
+  period. Model Usage retains v1 through its February 2027 retirement and
+  continues reading v1 history after retirement. Keep the two host APIs in
+  separate runtime adapters.
 - **Coordinated release:** all repositories cut **2.0.0** together. v2 is gated
   on wlib first; consumers bump their submodule only after wlib v2 tests pass.
 

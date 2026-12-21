@@ -35,7 +35,7 @@ Module extension: under OpenCode 2.0.27's local plugin loader, the Solid/OpenTUI
 ## Server-side rules (MUST)
 
 - **Title-gen skip**: on v2 title generation uses a separate `title` hook (structurally excluded), but keep the defensive `isTitleGenerator` guard so a tiny title system can never be captured.
-- **Drift throttling**: keep the 32-token drift threshold + 5-min timestamp refresh pattern; don't write the file when nothing material changed.
+- **Drift throttling**: keep the 32-token drift threshold + 5-min timestamp refresh pattern; don't rewrite the stored snapshot when nothing material changed. Both server generations write session rows to the same plugin-owned snapshot store, not JSON in the watched plugin directory.
 - **System snapshots** are pre-injection by design. The final system comes from the wlib sidecar (`wlib/src/core/system`, written by persona-injector). Never reorder capture to "fix" ordering — rely on the sidecar.
 - v2 `session.hook("context")` carries `event.tools` as `Record<name, { description, input }>`; rebuild `ToolDefSnapshot.rawText` from the complete effective tool set each call.
 - v1 `tool.definition` accumulates per-session tool defs; rebuild `rawText` from ALL accumulated defs, not just the latest.
