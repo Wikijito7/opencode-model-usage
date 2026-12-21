@@ -263,7 +263,7 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
     day.cacheWriteTokens = (day.cacheWriteTokens ?? 0) + (row.cache_write_tokens ?? 0)
     day.reasoningTokens = (day.reasoningTokens ?? 0) + (row.reasoning_tokens ?? 0)
     day.totalCost += row.cost ?? 0
-    day.messageCount += 1
+    day.messageCount = (day.messageCount ?? 0) + 1
 
     if (row.provider_id && row.model_id) {
       let dm = dayModels.get(dayMs)

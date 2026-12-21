@@ -162,7 +162,7 @@ export const ModelUsageServerPlugin = async () => {
       output: { system: string[] },
     ) => {
       const sessionID = _input.sessionID
-      currentSessionID = sessionID
+      currentSessionID = sessionID ?? null
       toolDefsCache = loadToolDefs()
       log("model-usage-server: system.transform for", sessionID, "tool defs cache reloaded:", Object.keys(toolDefsCache).length, "sessions")
       log("model-usage-server: system.transform, sessionID =", sessionID, "tool defs accumulated:", toolDefTextsBySession.size, "sessions")

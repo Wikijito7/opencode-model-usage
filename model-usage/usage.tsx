@@ -437,7 +437,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                     const adjList2 = gran === "week" ? adjCached?.weeks : adjCached?.days
                     adjPeriod = adjList2?.find(p => p.startMs === nextStart)
                   }
-                  if (adjPeriod) {
+                  if (adjPeriod?.models) {
                     modelCache.set(nextKey, {
                       models: adjPeriod.models,
                       totalInput: adjPeriod.inputTokens,
