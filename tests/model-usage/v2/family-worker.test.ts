@@ -200,6 +200,39 @@ describe("usage ledger worker", () => {
     try { expect(db.query("SELECT name FROM sqlite_master WHERE name = 'usage_message'").get()).toBeNull() }
     finally { db.close() }
   })
+
+  it("reports a not-yet-created host as retryable and can open it later", async () => {
+    await worker.terminate()
+    worker = new Worker(new URL("../../../model-usage/v2/usage-ledger-worker.ts", import.meta.url))
+    const command = { type: "open", hostPath: hostDbPath, ledgerPath: join(dir, "usage.db") }
+    const missing = nextMessage()
+    send(command)
+    expect(await missing).toEqual({ type: "unavailable", retryable: true })
+    expect(existsSync(hostDbPath)).toBe(false)
+
+    createHostDatabase(hostDbPath)
+    const ready = nextMessage(5_000, (reply) => reply.type === "ready" || reply.type === "unavailable")
+    send(command)
+    expect(await ready).toEqual({ type: "ready" })
+  })
+
+  it("reports a busy read-only host as retryable and recovers after the lock is released", async () => {
+    await worker.terminate()
+    worker = new Worker(new URL("../../../model-usage/v2/usage-ledger-worker.ts", import.meta.url))
+    createHostDatabase(hostDbPath)
+    const host = new Database(hostDbPath)
+    const command = { type: "open", hostPath: hostDbPath, ledgerPath: join(dir, "usage.db") }
+    try {
+      host.exec("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE")
+      const busy = nextMessage()
+      send(command)
+      expect(await busy).toEqual({ type: "unavailable", retryable: true })
+    } finally { host.close() }
+
+    const ready = nextMessage(5_000, (reply) => reply.type === "ready" || reply.type === "unavailable")
+    send(command)
+    expect(await ready).toEqual({ type: "ready" })
+  })
 })
 
 afterEach(async () => {

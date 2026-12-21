@@ -37,15 +37,17 @@ export function buildToolDefText(name: string, def: ToolDefLike): string {
 
 /** Build a `ToolDefSnapshot` from the effective tool set of one request. */
 export function buildToolDefSnapshot(tools: Record<string, ToolDefLike> | undefined): ToolDefSnapshot | null {
-  const entries = Object.entries(tools ?? {})
-  if (entries.length === 0) return null
+  return buildToolDefSnapshotFromTexts(Object.entries(tools ?? {}).map(([name, def]) => [name, buildToolDefText(name, def)]))
+}
+
+export function buildToolDefSnapshotFromTexts(entries: Iterable<readonly [string, string]>): ToolDefSnapshot | null {
   const fragments: ToolDefSnapshot["fragments"] = []
   const texts: string[] = []
-  for (const [name, def] of entries) {
-    const text = buildToolDefText(name, def)
+  for (const [name, text] of entries) {
     fragments.push({ label: name, tokens: estimateTokens(text) })
     texts.push(text)
   }
+  if (fragments.length === 0) return null
   return {
     t: fragments.reduce((sum, f) => sum + f.tokens, 0),
     ts: Date.now(),

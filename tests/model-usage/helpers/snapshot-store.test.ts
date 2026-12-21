@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test"
+import { describe, expect, it, spyOn } from "bun:test"
 import { Database } from "bun:sqlite"
 import { existsSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -71,6 +71,13 @@ describe("snapshot store", () => {
     const previous = { cache: process.env.XDG_CACHE_HOME, db: process.env.OPENCODE_DB }
     process.env.XDG_CACHE_HOME = dir
     process.env.OPENCODE_DB = join(dir, "host.db")
+    const pending: (() => void)[] = []
+    const realTimeout = globalThis.setTimeout
+    const timeout = spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      if (delay !== 50) return realTimeout(fn, delay, ...args)
+      pending.push(() => fn(...args))
+      return { unref() {} }
+    }) as typeof setTimeout)
     try {
       type Hook = (event: { sessionID: string; system: { text: string }[]; tools?: Record<string, { description: string }> }) => void
       let contextHook!: Hook
@@ -81,15 +88,28 @@ describe("snapshot store", () => {
       contextHook({ sessionID: "v2", system: [{ text: "A system" }], tools: { read: { description: "Read" } } })
       await v1Transform({ sessionID: "v1", model: {} as never }, { system: ["Another system"] })
       await v1["tool.definition"]({ toolID: "grep" }, { description: "Search", parameters: {} })
+      await v1["tool.definition"]({ toolID: "glob" }, { description: "Find files", parameters: {} })
       await v1Transform({ sessionID: "title", model: {} as never }, { system: ["You are a title generator"] })
       await v1["tool.definition"]({ toolID: "skip" }, { description: "Skip", parameters: {} })
       contextHook({ sessionID: "v2", system: [{ text: "A system" }], tools: {} })
 
       const path = snapshotDatabasePath()
+      expect(readSessionSnapshots("v1", path).tools).toBeUndefined()
+      expect(pending).toHaveLength(1)
+      pending.shift()!()
       expect(readSessionSnapshots("v2", path).tools?.fragments.map((part) => part.label)).toEqual(["read"])
-      expect(readSessionSnapshots("v1", path).tools?.fragments.map((part) => part.label)).toEqual(["grep"])
+      expect(readSessionSnapshots("v1", path).tools?.fragments.map((part) => part.label)).toEqual(["grep", "glob"])
       expect(readSessionSnapshots("title", path)).toEqual({})
+
+      await v1Transform({ sessionID: "v1", model: {} as never }, { system: ["Another system"] })
+      await v1["tool.definition"]({ toolID: "grep" }, { description: "Search", parameters: {} })
+      await v1["tool.definition"]({ toolID: "glob" }, { description: "Find files", parameters: {} })
+      expect(pending).toHaveLength(0)
+      const db = new Database(path, { readonly: true })
+      try { expect(db.query("SELECT COUNT(*) AS count FROM snapshot_blob").get()).toEqual({ count: 4 }) }
+      finally { db.close() }
     } finally {
+      timeout.mockRestore()
       if (previous.cache === undefined) delete process.env.XDG_CACHE_HOME
       else process.env.XDG_CACHE_HOME = previous.cache
       if (previous.db === undefined) delete process.env.OPENCODE_DB

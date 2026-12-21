@@ -5,6 +5,8 @@ export function ledgerSidebarTotals({ totals, attribution }: LedgerFamilySnapsho
   const buckets = attribution?.buckets
   const cost = attribution?.cost ?? 0
   const usable = buckets !== undefined && cost > 0 && cost > buckets.unallocated
+  // Keep the denominator inclusive: cache reads and unattributed cost belong
+  // to Total, but aren't charged again to either displayed direction.
   const scale = usable ? totals.cost / cost : 0
   return {
     nonCachedInput: totals.tokensInput,

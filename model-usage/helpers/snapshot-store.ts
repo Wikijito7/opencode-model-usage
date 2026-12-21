@@ -59,7 +59,7 @@ function maintenance(db: Database, now: number): void {
   db.query("INSERT OR REPLACE INTO snapshot_meta VALUES ('purge', ?)").run(now)
 }
 
-function withWriter(path: string, run: (db: Database) => void): void {
+function withWriter(path: string, run: (db: Database) => void): boolean {
   let db: Database | undefined
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
@@ -70,11 +70,13 @@ function withWriter(path: string, run: (db: Database) => void): void {
     if (version === 0) {
       db.exec("PRAGMA journal_mode = WAL")
       db.transaction(() => db!.exec(SCHEMA)).immediate()
-    } else if (version !== 1) return
+    } else if (version !== 1) return false
     run(db)
+    return true
   } catch {
     // Snapshot capture is optional and must not interrupt a model request.
     log("Could not update model-usage snapshots")
+    return false
   } finally {
     db?.close()
   }
@@ -85,8 +87,8 @@ export function updateSessionSnapshots(
   update: (previous: Snapshots) => Snapshots,
   path = snapshotDatabasePath(),
   now = Date.now(),
-): void {
-  withWriter(path, (db) => {
+): boolean {
+  return withWriter(path, (db) => {
     db.transaction(() => {
       const next = update(readRows(db, sessionID))
       if (next.system) put(db, sessionID, "system", next.system)

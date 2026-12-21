@@ -25,19 +25,31 @@
 import type { Model } from "@opencode-ai/sdk/v2"
 import { importLegacySnapshots, updateSessionSnapshots } from "./model-usage/helpers/snapshot-store"
 import {
-  buildToolDefSnapshot, isTitleGenerator, mergeSystemSnapshot, PLUGIN_ID, setup as v2Setup,
+  buildToolDefSnapshotFromTexts, buildToolDefText, isTitleGenerator, mergeSystemSnapshot, PLUGIN_ID, setup as v2Setup,
 } from "./model-usage/server-setup"
 
 const MAX_V1_TOOL_SESSIONS = 64
+const V1_TOOL_BATCH_MS = 50
 
-type Tool = { description: string; input: unknown }
+type ToolBatch = { definitions: Map<string, string>; dirty: boolean; timer?: ReturnType<typeof setTimeout> }
 
 export const ModelUsageServerPlugin = async () => {
   importLegacySnapshots()
   // The v1 tool-definition hook has no session ID. Keep the existing
   // best-effort attribution per activation, never across title requests.
   let currentSessionID: string | null = null
-  const toolsBySession = new Map<string, Map<string, Tool>>()
+  const toolsBySession = new Map<string, ToolBatch>()
+
+  function flushTools(sessionID: string, batch: ToolBatch) {
+    clearTimeout(batch.timer)
+    batch.timer = undefined
+    if (!batch.dirty) return
+    const snapshot = buildToolDefSnapshotFromTexts(batch.definitions)
+    if (!snapshot) return
+    batch.dirty = !updateSessionSnapshots(sessionID, (previous) =>
+      snapshot.rawText === previous.tools?.rawText ? {} : { tools: snapshot },
+    )
+  }
 
   return {
     "experimental.chat.system.transform": async (
@@ -60,19 +72,29 @@ export const ModelUsageServerPlugin = async () => {
     ) => {
       const sessionID = currentSessionID
       if (!sessionID) return
-      const tools = toolsBySession.get(sessionID) ?? new Map<string, Tool>()
-      tools.set(input.toolID, { description: output.description, input: output.parameters })
-      toolsBySession.delete(sessionID)
-      toolsBySession.set(sessionID, tools)
-      if (toolsBySession.size > MAX_V1_TOOL_SESSIONS) {
-        const oldest = toolsBySession.keys().next().value
-        if (oldest !== undefined) toolsBySession.delete(oldest)
+      const batch: ToolBatch = toolsBySession.get(sessionID) ?? { definitions: new Map(), dirty: false }
+      let text: string
+      try { text = buildToolDefText(input.toolID, { description: output.description, input: output.parameters }) }
+      catch { return /* Malformed definitions must not interrupt the request. */ }
+      if (text !== batch.definitions.get(input.toolID)) {
+        batch.definitions.set(input.toolID, text)
+        batch.dirty = true
       }
-      updateSessionSnapshots(sessionID, (previous) => {
-        const snapshot = buildToolDefSnapshot(Object.fromEntries(tools))
-        if (snapshot && snapshot.rawText !== previous.tools?.rawText) return { tools: snapshot }
-        return {}
-      })
+      toolsBySession.delete(sessionID)
+      toolsBySession.set(sessionID, batch)
+      if (toolsBySession.size > MAX_V1_TOOL_SESSIONS) {
+        const oldest = toolsBySession.entries().next().value
+        if (oldest) {
+          flushTools(...oldest)
+          toolsBySession.delete(oldest[0])
+        }
+      }
+      if (batch.dirty && batch.timer === undefined) {
+        // v1 invokes this hook once per tool. Write the burst as one snapshot.
+        batch.timer = setTimeout(() => flushTools(sessionID, batch), V1_TOOL_BATCH_MS)
+        const timer = batch.timer as unknown as { unref?: () => void }
+        timer.unref?.()
+      }
     },
   }
 }

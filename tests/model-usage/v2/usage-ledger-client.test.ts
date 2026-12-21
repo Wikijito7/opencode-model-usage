@@ -6,11 +6,17 @@ class WorkerFixture {
   commands: LedgerWorkerCommand[] = []
   terminations = 0
   private receive?: (message: LedgerWorkerEvent) => void
+  private onError?: (error: Error) => void
+  private onExit?: (code: number) => void
 
   on(...args: ["error", (error: Error) => void] | ["exit", (code: number) => void] | ["message", (event: LedgerWorkerEvent) => void]) {
     if (args[0] === "message") this.receive = args[1]
+    if (args[0] === "error") this.onError = args[1]
+    if (args[0] === "exit") this.onExit = args[1]
   }
   reply(event: LedgerWorkerEvent) { this.receive?.(event) }
+  error() { this.onError?.(new Error("worker crashed")) }
+  exit() { this.onExit?.(1) }
   postMessage(command: LedgerWorkerCommand) { this.commands.push(command) }
   async terminate() { return ++this.terminations }
   unref() {}
@@ -19,6 +25,7 @@ class WorkerFixture {
 async function withClient(run: (
   client: ReturnType<typeof createUsageLedgerClient>, worker: WorkerFixture,
   timers: Map<ReturnType<typeof setTimeout>, { delay: number | undefined; run: () => void }>,
+  workers: WorkerFixture[],
 ) => Promise<void>) {
   const timers = new Map<ReturnType<typeof setTimeout>, { delay: number | undefined; run: () => void }>()
   let nextTimer = 0
@@ -30,9 +37,13 @@ async function withClient(run: (
   const clear = spyOn(globalThis, "clearTimeout").mockImplementation((handle: Parameters<typeof clearTimeout>[0]) => {
     if (handle !== undefined) timers.delete(handle as ReturnType<typeof setTimeout>)
   })
-  const worker = new WorkerFixture()
-  const client = createUsageLedgerClient([], () => worker)
-  try { await run(client, worker, timers) }
+  const workers: WorkerFixture[] = []
+  const client = createUsageLedgerClient([], () => {
+    const worker = new WorkerFixture()
+    workers.push(worker)
+    return worker
+  })
+  try { await run(client, workers[0], timers, workers) }
   finally {
     client.dispose()
     clear.mockRestore()
@@ -61,6 +72,54 @@ it("times out only the unanswered request and ignores its late reply", () => wit
   worker.reply({ type: "family", id: second.id, snapshot })
   expect(await next).toEqual(snapshot)
   expect(timers.size).toBe(0)
+}))
+
+it("reopens with backoff after a retryable failure and ignores old worker events", () => withClient(async (client, worker, timers, workers) => {
+  const notifications: unknown[] = []
+  client.subscribe((ids) => notifications.push(ids))
+  const pending = client.family("root")
+  worker.reply({ type: "unavailable", retryable: true })
+  expect(await pending).toBeNull()
+  expect(client.unavailable()).toBe(true)
+  const firstRetry = [...timers.values()][0]
+  expect(firstRetry.delay).toBe(250)
+  client.rescan(true)
+  expect(workers).toHaveLength(1)
+
+  const prices = [{ providerID: "provider", modelID: "model", cost: [{ input: 1, output: 2 }] }]
+  client.prices(prices)
+  firstRetry.run()
+  expect(workers[1].commands).toMatchObject([{ type: "open", models: prices }])
+  worker.reply({ type: "ready" })
+  worker.exit()
+  expect(client.unavailable()).toBe(true)
+  expect(timers.size).toBe(0)
+  workers[1].error()
+  const secondRetry = [...timers.values()][0]
+  expect(secondRetry.delay).toBe(500)
+  secondRetry.run()
+  workers[2].reply({ type: "ready" })
+  expect(client.unavailable()).toBe(false)
+  expect(notifications).toEqual([null, null])
+
+  workers[2].exit()
+  expect([...timers.values()][0].delay).toBe(250)
+  client.dispose()
+  expect(timers.size).toBe(0)
+  expect(workers).toHaveLength(3)
+}))
+
+it("does not repeatedly reopen after a non-retryable configuration error", () => withClient(async (client, worker, timers, workers) => {
+  worker.reply({ type: "unavailable" })
+  expect(client.unavailable()).toBe(true)
+  expect(timers.size).toBe(0)
+  client.refresh("root")
+  client.rescan()
+  expect(await client.family("root")).toBeNull()
+  expect(workers).toHaveLength(1)
+  client.rescan(true)
+  expect(workers).toHaveLength(2)
+  expect(workers[1].commands.map((command) => command.type)).toEqual(["open", "rescan"])
 }))
 
 it("settles outstanding requests and drops queued refreshes on teardown", () => withClient(async (client, worker, timers) => {

@@ -24,13 +24,22 @@ export function createUsageLedgerClient(models: PriceModels = [],
 ) {
   const ledgerPath = join(modelUsageProfileCacheDir(), "usage.db")
   let worker: LedgerWorkerPort | undefined
+  let disposed = false
   let unavailable = false
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let retryDelay = 250
   let nextID = 0
   let flushTimer: ReturnType<typeof setTimeout> | undefined
   const dirty = new Set<string>()
   const requests = new Map<number, Pending>()
   const listeners = new Set<(ids: readonly string[] | null) => void>()
   const recentViews = new Map<string, CachedUsageView>()
+  const pricesByModel = new Map<string, PriceModels[number]>()
+
+  function rememberPrices(models: PriceModels) {
+    for (const model of models) pricesByModel.set(JSON.stringify([model.providerID, model.modelID]), model)
+  }
+  rememberPrices(models)
 
   function settle(id: number, reply: QueryReply | null) {
     const request = requests.get(id)
@@ -49,19 +58,30 @@ export function createUsageLedgerClient(models: PriceModels = [],
     for (const id of requests.keys()) settle(id, null)
     if (handle) {
       try { void handle.terminate().catch(() => {}) } catch { /* Already stopped. */ }
-      for (const notify of listeners) notify(null)
     }
   }
 
-  function fail(reason: string) {
+  function fail(reason: string, retryable: boolean) {
+    const changed = !unavailable
     unavailable = true
     log("Usage ledger worker unavailable:", reason)
     stop()
+    if (retryable && !disposed && retryTimer === undefined) {
+      const timer = setTimeout(() => {
+        retryTimer = undefined
+        openWorker()
+      }, retryDelay)
+      retryTimer = timer
+      const unreferencedTimer = timer as unknown as { unref?: () => void }
+      unreferencedTimer.unref?.()
+      retryDelay = Math.min(retryDelay * 2, 5_000)
+    }
+    if (changed) for (const notify of listeners) notify(null)
   }
 
   function post(command: LedgerWorkerCommand): void {
     if (!worker) return
-    try { worker.postMessage(command) } catch { fail(`could not post ${command.type} message`) }
+    try { worker.postMessage(command) } catch { fail(`could not post ${command.type} message`, true) }
   }
 
   function request<T>(make: (id: number) => LedgerWorkerCommand, read: (reply: QueryReply | null) => T | null): Promise<T | null> {
@@ -74,20 +94,30 @@ export function createUsageLedgerClient(models: PriceModels = [],
     })
   }
 
-  try {
-    worker = startWorker()
-    worker.on("error", (error) => { if (worker) fail(error.name) })
-    worker.on("exit", (code) => { if (worker) fail(`worker exited (${code})`) })
-    worker.on("message", (event: LedgerWorkerEvent) => {
-      if (event.type === "family" || event.type === "history") settle(event.id, event)
-      else if (event.type === "unavailable") fail("could not read or update usage")
-      else if (event.type === "ready" || event.type === "changed") {
-        for (const notify of listeners) notify(event.type === "changed" ? event.sessionIDs : null)
-      }
-    })
-    worker.unref()
-    post({ type: "open", models, hostPath: resolveHostDatabasePath(), ledgerPath })
-  } catch { fail("could not start worker") }
+  function openWorker() {
+    if (disposed || worker || retryTimer !== undefined) return
+    try {
+      const handle = startWorker()
+      worker = handle
+      handle.on("error", (error) => { if (worker === handle) fail(error.name, true) })
+      handle.on("exit", (code) => { if (worker === handle) fail(`worker exited (${code})`, true) })
+      handle.on("message", (event: LedgerWorkerEvent) => {
+        if (worker !== handle) return
+        if (event.type === "family" || event.type === "history") settle(event.id, event)
+        else if (event.type === "unavailable") fail("could not read or update usage", event.retryable === true)
+        else if (event.type === "ready" || event.type === "changed") {
+          if (event.type === "ready") {
+            unavailable = false
+            retryDelay = 250
+          }
+          for (const notify of listeners) notify(event.type === "changed" ? event.sessionIDs : null)
+        }
+      })
+      handle.unref()
+      post({ type: "open", models: [...pricesByModel.values()], hostPath: resolveHostDatabasePath(), ledgerPath })
+    } catch { fail("could not start worker", true) }
+  }
+  openWorker()
 
   return {
     unavailable: () => unavailable,
@@ -115,12 +145,19 @@ export function createUsageLedgerClient(models: PriceModels = [],
       }
       return result
     },
-    rescan(force = false) { post({ type: "rescan", force }) },
+    rescan(force = false) {
+      if (!worker && force) openWorker()
+      post({ type: "rescan", force })
+    },
     subscribe(notify: (ids: readonly string[] | null) => void): () => void {
       listeners.add(notify)
       return () => { listeners.delete(notify) }
     },
-    prices(models: PriceModels) { post({ type: "prices", models }) },
+    prices(models: PriceModels) {
+      if (disposed) return
+      rememberPrices(models)
+      post({ type: "prices", models })
+    },
     refresh(sessionID: string) {
       if (!worker || !sessionID) return
       dirty.add(sessionID)
@@ -133,6 +170,9 @@ export function createUsageLedgerClient(models: PriceModels = [],
       }, 300)
     },
     dispose() {
+      disposed = true
+      clearTimeout(retryTimer)
+      retryTimer = undefined
       listeners.clear()
       stop()
     },

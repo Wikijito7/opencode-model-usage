@@ -27,13 +27,19 @@ export type LedgerWorkerEvent =
   | { type: "totals"; id: number; totals: LedgerTotals | null; complete: boolean }
   | { type: "family"; id: number; snapshot: LedgerFamilySnapshot | null }
   | { type: "history"; id: number; result: LedgerHistoryResult | null }
-  | { type: "unavailable" }
+  | { type: "unavailable"; retryable?: true }
 
 export type LedgerFamilySnapshot = {
   totals: FamilyTotals
   attribution: LedgerTotals | null
   models?: ModelStat[]
   sessionIDs?: string[]
+}
+
+function retryableLedgerError(error: unknown): boolean {
+  const { code, message } = (error ?? {}) as { code?: string; message?: string }
+  return code === "ENOENT" || code === "SQLITE_CANTOPEN" || code?.startsWith("SQLITE_BUSY") === true
+    || code?.startsWith("SQLITE_LOCKED") === true || message === "OpenCode usage tables are missing"
 }
 
 /** One connection to the host (read-only) and one writer to the private ledger. */
@@ -52,6 +58,8 @@ function openLedger(hostPath: string, ledgerPath: string) {
   const host = new Database(hostFile, { readonly: true })
   let db: Database | undefined
   try {
+    // Busy waits are bounded and occur only in this worker, not in the TUI.
+    host.exec("PRAGMA busy_timeout = 1500")
     closeSync(openSync(target, "a", 0o600))
     const hostStat = statSync(hostFile)
     const ledgerStat = statSync(target)
@@ -140,6 +148,12 @@ if (parentPort) {
 
   function send(event: LedgerWorkerEvent) { port.postMessage(event) }
 
+  function reportFailure(error: unknown) {
+    try { close() } finally {
+      send(retryableLedgerError(error) ? { type: "unavailable", retryable: true } : { type: "unavailable" })
+    }
+  }
+
   function scheduleScan(force = false) {
     if (!handles || timer !== undefined || (!force && scanned && Date.now() - scannedAt < 30_000)) return
     const plan = handles.ledger.reconciliationCandidates()
@@ -155,7 +169,8 @@ if (parentPort) {
   function prewarmClosedMonths() {
     prewarmTimer = undefined
     if (!handles || !scanned) return
-    const earliest = handles.earliestUsage()
+    let earliest: number | null
+    try { earliest = handles.earliestUsage() } catch { return }
     if (earliest === null) return
     const now = new Date()
     while (nextWarmMonth <= 12) {
@@ -167,8 +182,10 @@ if (parentPort) {
         startMs: Date.UTC(year, month, 1), endMs, previousStartMs: Date.UTC(year, month - 1, 1),
         granularity: "month", referenceNow: now.getTime(), trendsMode: "follow", sessionSort: "tokens",
       }
-      if (handles.viewCache.has(request)) continue
-      try { handles.viewCache.save(request, handles.history(request)) }
+      try {
+        if (handles.viewCache.has(request)) continue
+        handles.viewCache.save(request, handles.history(request))
+      }
       catch { /* Prefetch is optional. The normal read can still retry. */ }
       if (nextWarmMonth <= 12) prewarmTimer = setTimeout(prewarmClosedMonths, 100)
       return
@@ -208,9 +225,8 @@ if (parentPort) {
         send({ type: "ready" })
         if (nextWarmMonth <= 12) prewarmTimer = setTimeout(prewarmClosedMonths, 750)
       }
-    } catch {
-      close()
-      send({ type: "unavailable" })
+    } catch (error) {
+      reportFailure(error)
     }
   }
 
@@ -259,14 +275,12 @@ if (parentPort) {
           port.close()
           break
       }
-    } catch {
+    } catch (error) {
       if (command.type === "totals") send({ type: "totals", id: command.id, totals: null, complete: false })
+      if (retryableLedgerError(error)) reportFailure(error)
       else if (command.type === "family") send({ type: "family", id: command.id, snapshot: null })
       else if (command.type === "history") send({ type: "history", id: command.id, result: null })
-      else {
-        close()
-        send({ type: "unavailable" })
-      }
+      else if (command.type !== "totals") reportFailure(error)
     }
   })
 }
