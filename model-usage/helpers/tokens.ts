@@ -15,18 +15,32 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4)
 }
 
+/** OpenCode v2's released text estimate, distinct from legacy ceil(chars/4). */
+export function estimateContextTokens(text: string): number {
+  return Math.round(text.length / 4)
+}
+
+/** v2 defaults for media estimates; undefined denotes a non-media attachment. */
+export function estimateContextMediaTokens(mime?: string): number | undefined {
+  const type = mime?.toLowerCase().split(";", 1)[0].trim()
+  if (type?.startsWith("image/")) return 1500
+  if (type === "application/pdf") return 2000
+  if (type?.startsWith("audio/") || type?.startsWith("video/")) return 0
+  return undefined
+}
+
 /**
  * Estimates the visible assistant text token count from message parts using char/4.
  * Excludes tool calls/results and other non-text parts to stay consistent with ASSISTANT category.
  */
-export function estimateVisibleOutputTokens(parts: readonly TextPartLike[] | undefined | null): number {
+export function estimateVisibleOutputTokens(parts: readonly TextPartLike[] | undefined | null, estimate = estimateTokens): number {
   if (!parts) {
     log("estimateVisibleOutputTokens: no parts provided, returning 0")
     return 0
   }
   const textParts = parts.filter((p) => p?.type === "text")
   const text = textParts.map((p) => p?.text ?? "").join("")
-  const estimated = estimateTokens(text)
+  const estimated = estimate(text)
   log(`estimateVisibleOutputTokens: textParts count = ${textParts.length}, combined length = ${text.length} chars, estimated visible tokens = ${estimated}`)
   return estimated
 }
@@ -71,26 +85,18 @@ export function scaleEntries<T extends { tokens: number }>(entries: readonly T[]
   }
 
   const measuredSum = out.reduce((s, e) => s + e.tokens, 0)
-  if (measuredSum <= 0) {
-    const share = Math.round(targetTotal / out.length)
-    for (let i = 0; i < out.length; i++) {
-      out[i].tokens = i === 0
-        ? Math.max(0, Math.round(targetTotal) - share * (out.length - 1))
-        : share
-    }
-    return out
-  }
-
-  const factor = targetTotal / measuredSum
   let accumulated = 0
   for (const e of out) {
-    e.tokens = Math.max(0, Math.round(e.tokens * factor))
+    e.tokens = Math.max(0, Math.round(measuredSum > 0 ? e.tokens * targetTotal / measuredSum : targetTotal / out.length))
     accumulated += e.tokens
   }
   // Push the rounding remainder onto the first entry so the sum is exact.
-  const diff = Math.round(targetTotal) - accumulated
-  if (diff !== 0) {
-    out[0].tokens = Math.max(0, out[0].tokens + diff)
+  let diff = Math.round(targetTotal) - accumulated
+  for (const e of out) {
+    if (diff === 0) break
+    const adjustment = Math.max(-e.tokens, diff)
+    e.tokens += adjustment
+    diff -= adjustment
   }
   return out
 }

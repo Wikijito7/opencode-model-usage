@@ -103,9 +103,8 @@ export function aggregateModelStats(records: readonly ModelUsageRecord[]): Model
 export type ModelSortKey = "tokens" | "cost" | "price"
 
 /**
- * Raw token total for a model: billed input + output + cache read + cache
- * write. Reasoning is deliberately excluded because it overlaps output for
- * most providers.
+ * Legacy model ordering and v1 export basis: input + output + both cache types.
+ * v2 display callers use the accounting helper instead.
  */
 export function modelTokenTotal(m: Pick<ModelUsage, "totalInput" | "totalOutput" | "totalCacheRead" | "totalCacheWrite">): number {
   return (m.totalInput ?? 0) + (m.totalOutput ?? 0) + (m.totalCacheRead ?? 0) + (m.totalCacheWrite ?? 0)
@@ -116,8 +115,8 @@ export function modelTokenTotal(m: Pick<ModelUsage, "totalInput" | "totalOutput"
  * Uses the raw token total (cache included) so cache-priced models are not
  * inflated. null when the model has zero tokens.
  */
-export function costPerMillion(m: ModelUsage): number | null {
-  const total = modelTokenTotal(m)
+export function costPerMillion(m: ModelUsage, countTokens: (m: ModelUsage) => number = modelTokenTotal): number | null {
+  const total = countTokens(m)
   if (total === 0) return null
   return (m.totalCost / total) * 1_000_000
 }
@@ -132,7 +131,7 @@ export function costPerMillion(m: ModelUsage): number | null {
  *
  * Structured as a switch so a future "efficiency" key is a one-line addition.
  */
-export function sortModels(models: readonly ModelUsage[], key: ModelSortKey): ModelUsage[] {
+export function sortModels(models: readonly ModelUsage[], key: ModelSortKey, countTokens: (m: ModelUsage) => number = modelTokenTotal): ModelUsage[] {
   return [...models].sort((a, b) => {
     let diff: number
     switch (key) {
@@ -140,11 +139,11 @@ export function sortModels(models: readonly ModelUsage[], key: ModelSortKey): Mo
         diff = b.totalCost - a.totalCost
         break
       case "price":
-        diff = priceCompare(a, b)
+        diff = priceCompare(a, b, countTokens)
         break
       case "tokens":
       default:
-        diff = modelTokenTotal(b) - modelTokenTotal(a)
+        diff = countTokens(b) - countTokens(a)
         break
     }
     if (diff !== 0) return diff
@@ -152,9 +151,9 @@ export function sortModels(models: readonly ModelUsage[], key: ModelSortKey): Mo
   })
 }
 
-function priceCompare(a: ModelUsage, b: ModelUsage): number {
-  const pa = costPerMillion(a)
-  const pb = costPerMillion(b)
+function priceCompare(a: ModelUsage, b: ModelUsage, countTokens: (m: ModelUsage) => number): number {
+  const pa = costPerMillion(a, countTokens)
+  const pb = costPerMillion(b, countTokens)
   // Nulls (zero-token models) sort last, regardless of the other's value.
   if (pa === null && pb === null) return 0
   if (pa === null) return 1

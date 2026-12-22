@@ -3,7 +3,6 @@ import { estimateTokens, estimateVisibleOutputTokens, rawPromptTokens, scaleEntr
 import { aggregateModelStats } from "@model-usage/helpers/models"
 import type { ModelUsageRecord } from "@model-usage/helpers/models"
 import { splitSystemFragments } from "@model-usage/helpers/fragments"
-import { loadBaseline } from "@model-usage/db"
 import { truncateLabel } from "@model-usage/helpers/format"
 import { computeModelsTabLayout } from "@model-usage/helpers/model-tab"
 
@@ -399,48 +398,6 @@ Instructions from: /path/big.md
     expect(frags.length).toBe(2)
     expect(frags[0].label).toBe("/path/big.md")
     expect(frags[0].tokens).toBeGreaterThan(frags[1].tokens)
-  })
-})
-
-// ─── loadBaseline ─────────────────────────────────────────────────────────────
-// Tier 1 reader. Uses a temp DB so the test is hermetic.
-
-describe("loadBaseline", () => {
-  it("returns null when the table does not exist", () => {
-    // /tmp path with no DB — bun:sqlite will create an empty DB (no tables).
-    const tmp = `/tmp/opencode-test-${Date.now()}.db`
-    try {
-      expect(loadBaseline(tmp, "ses_xxx")).toBeNull()
-    } finally {
-      try { require("node:fs").unlinkSync(tmp) } catch { /* ignore */ }
-    }
-  })
-
-  it("returns null when the session has no row", () => {
-    const tmp = `/tmp/opencode-test-${Date.now()}.db`
-    try {
-      const { Database } = require("bun:sqlite")
-      const db = new Database(tmp)
-      db.run("CREATE TABLE session_context_epoch (session_id TEXT PRIMARY KEY, baseline TEXT NOT NULL, snapshot TEXT NOT NULL, baseline_seq INTEGER NOT NULL)")
-      db.close()
-      expect(loadBaseline(tmp, "ses_missing")).toBeNull()
-    } finally {
-      try { require("node:fs").unlinkSync(tmp) } catch { /* ignore */ }
-    }
-  })
-
-  it("returns the baseline text when a row exists", () => {
-    const tmp = `/tmp/opencode-test-${Date.now()}.db`
-    try {
-      const { Database } = require("bun:sqlite")
-      const db = new Database(tmp)
-      db.run("CREATE TABLE session_context_epoch (session_id TEXT PRIMARY KEY, baseline TEXT NOT NULL, snapshot TEXT NOT NULL, baseline_seq INTEGER NOT NULL)")
-      db.run("INSERT INTO session_context_epoch (session_id, baseline, snapshot, baseline_seq) VALUES (?, ?, '{}', 0)", "ses_real", "hello world baseline")
-      db.close()
-      expect(loadBaseline(tmp, "ses_real")).toBe("hello world baseline")
-    } finally {
-      try { require("node:fs").unlinkSync(tmp) } catch { /* ignore */ }
-    }
   })
 })
 

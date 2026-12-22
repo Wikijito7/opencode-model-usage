@@ -119,17 +119,18 @@ Feature-specific serializers (usage, analyze, …) live in the consuming plugin,
 
 ## Submodule upkeep
 
-- **Current pin: `a84759066ee6071f5c312d4cfcc543091f5141c3` (short `a847590`)** —
-  "Added OpenCode 2.0 host adapters (#6)": the merged wlib `main` commit. It
-  carries the v1/v2 `WlibHost` adapters and the success/warning theme support:
+- **Current pin: `ba0fcdd3c653f2cedc6583c910239335189239b3` (short `ba0fcdd`)** —
+  "Isolate Solid mocks in UI tests (#7)". It keeps wlib's Solid test mocks out
+  of the consuming plugin's test process. It also includes the v1/v2
+  `WlibHost` adapters and the success/warning theme support from #6:
   optional `success`/`warning` on the base `ThemePalette`, narrowed to required
   (with `selectedText`) on `SemanticThemePalette`, plus
   `ThemePaletteFallbacks.success`/`.warning` and
   `THEME_DEFAULTS.success`/`.warning` (`#22c55e` / `#eab308`), and maps
   `text.feedback.success.base` / `text.feedback.warning.base` in the v2 resolver
   (v1 reads `theme.success` / `theme.warning`).
-- **Publish status:** `a847590` is **published on `opencode-wlib` `main`** (it is
-  the current `origin/main` tip), so any clone can fetch it. Verify the remote
+- **Publish status:** `ba0fcdd` is **published on `opencode-wlib` `main`**,
+  so any clone can fetch it. Verify the remote
   before bumping with `git -C model-usage/wlib fetch origin` and
   `git -C model-usage/wlib rev-parse origin/main`.
 - **Chosen source branch:** this project pins the merged `main` lineage; future

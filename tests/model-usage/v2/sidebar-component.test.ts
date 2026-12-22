@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, mock, spyOn } from "bun:test"
 import { createSignal, fakeSolid } from "./support/fake-solid"
 import { installQuotaMock, quotaState, resetQuotaMockState } from "./support/quota-mock"
-import { getComputeCalls, installDomainMock, resetComputeCalls } from "./support/domain-mock"
 
 // ─── Headless rendering ─────────────────────────────────────────────────────
 //
@@ -18,7 +17,6 @@ const Fragment = (props: { children?: unknown }) => props?.children ?? null
 const jsxRuntime = { jsx, jsxs: jsx, jsxDEV: jsx, Fragment }
 
 const ZERO_TOTALS = {
-  peakInputTokens: 0,
   outputTokens: 0,
   cacheRead: 0,
   cacheWrite: 0,
@@ -26,6 +24,7 @@ const ZERO_TOTALS = {
   nonCachedInput: 0,
   inputCost: 0,
   outputCost: 0,
+  ledger: { totalCost: 0, pending: false, projected: false },
 }
 
 let UsageSidebar: (props: unknown) => unknown
@@ -50,7 +49,6 @@ beforeAll(() => {
     insert: (_parent: unknown, child: unknown) => child,
   }))
   installQuotaMock()
-  installDomainMock()
 
   UsageSidebar = (require("@model-usage/v2/sidebar") as { default: (props: unknown) => unknown }).default
   store = require("@model-usage/v2/quota-store") as typeof import("@model-usage/v2/quota-store")
@@ -120,15 +118,13 @@ function makeHarness(opts: HarnessOptions = {}) {
 
 type Harness = ReturnType<typeof makeHarness>
 
-function render(harness: Harness, familyTotals?: unknown, pricingLookup?: unknown) {
-  const props: Record<string, unknown> = {
+function render(harness: Harness, familyTotals: unknown = ZERO_TOTALS) {
+  return UsageSidebar({
     context: harness.context,
     host: harness.host,
     session_id: harness.sessionID,
-  }
-  if (familyTotals !== undefined) props.familyTotals = familyTotals
-  if (pricingLookup !== undefined) props.pricingLookup = pricingLookup
-  return (UsageSidebar as (p: unknown) => unknown)(props)
+    familyTotals: typeof familyTotals === "function" ? familyTotals : () => familyTotals,
+  })
 }
 
 /** Flatten every string in a recorded JSX tree. */
@@ -152,7 +148,6 @@ function collectText(node: unknown, out: string[] = []): string[] {
 beforeEach(() => {
   fakeSolid.flushCleanups()
   resetQuotaMockState()
-  resetComputeCalls()
   quotaState.intercept = true
   now = 1_700_000_000_000
   process.env.GITHUB_TOKEN = "test-token"
@@ -286,16 +281,27 @@ describe("header scope (removed)", () => {
 // ─── familyTotals prop ──────────────────────────────────────────────────────
 
 describe("familyTotals prop", () => {
-  it("renders injected totals and skips the in-memory aggregation", () => {
+  it("includes cache write and reasoning on the ledger lines but shows the full cost separately", () => {
+    const harness = makeHarness({ config: "anthropic/claude" })
+    const text = collectText(render(harness, {
+      ...ZERO_TOTALS,
+      nonCachedInput: 100, cacheWrite: 20, cacheRead: 300, outputTokens: 50, reasoningTokens: 10,
+      inputCost: 1, outputCost: 2, ledger: { totalCost: 4, pending: false, projected: false },
+    }))
+
+    expect(text).toContain("↑ 120 tokens".padEnd(26) + "$1.00")
+    expect(text).toContain("↓ 60 tokens".padEnd(26) + "$2.00")
+    expect(text).toContain("◎ 300 cache read")
+    expect(text).toContain("Total".padEnd(26) + "$4.00")
+  })
+
+  it("renders the provided conversation totals", () => {
     const harness = makeHarness({
       config: "anthropic/claude",
       messages: [{ type: "assistant", tokens: { input: 1 } }],
     })
     const injected = {
       ...ZERO_TOTALS,
-      // The raw context aggregate is intentionally NOT rendered: only the
-      // billed (non-cached) input belongs on the ↑ line.
-      peakInputTokens: 999_999,
       nonCachedInput: 111,
       outputTokens: 222,
       cacheRead: 444,
@@ -303,12 +309,12 @@ describe("familyTotals prop", () => {
       reasoningTokens: 6,
       inputCost: 1.5,
       outputCost: 2.5,
+      ledger: { totalCost: 4, pending: false, projected: false },
     }
     const text = collectText(render(harness, injected))
 
-    expect(getComputeCalls()).toBe(0)
-    expect(text.some((line) => line.includes("↑ 111 tokens"))).toBe(true)
-    expect(text.some((line) => line.includes("222 tokens"))).toBe(true)
+    expect(text.some((line) => line.includes("↑ 116 tokens"))).toBe(true)
+    expect(text.some((line) => line.includes("228 tokens"))).toBe(true)
     expect(text.some((line) => line.includes("◎ 444 cache read"))).toBe(true)
     expect(text.some((line) => line.includes("5 cache write"))).toBe(true)
     expect(text.some((line) => line.includes("6 reasoning"))).toBe(true)
@@ -325,8 +331,8 @@ describe("familyTotals prop", () => {
     const outputLine = text.find((line) => line.startsWith("↓ "))
     const cachedLine = text.find((line) => line.startsWith("◎ "))
     const totalLine = text.find((line) => line.startsWith("Total"))
-    expect(billedLine).toBe("↑ 111 tokens".padEnd(26) + "$1.50")
-    expect(outputLine).toBe("↓ 222 tokens".padEnd(26) + "$2.50")
+    expect(billedLine).toBe("↑ 116 tokens".padEnd(26) + "$1.50")
+    expect(outputLine).toBe("↓ 228 tokens".padEnd(26) + "$2.50")
     expect(cachedLine).toBe("◎ 444 cache read")
     expect(totalLine).toBe("Total".padEnd(26) + "$4.00")
     // The cost shard starts at column 26, not 32.
@@ -346,6 +352,7 @@ describe("familyTotals prop", () => {
       cacheRead: 444,
       inputCost: 1.5,
       outputCost: 2.5,
+      ledger: { totalCost: 4, pending: false, projected: false },
     }
     const text = collectText(render(harness, injected))
 
@@ -379,14 +386,12 @@ describe("familyTotals prop", () => {
     const harness = makeHarness({ config: "anthropic/claude" })
     const injected = {
       ...ZERO_TOTALS,
-      // The historical bug: ↑ rendered peakInputTokens (input + cache read),
-      // turning ~2M billed tokens into a 191M line.
-      peakInputTokens: 191_000_000,
       nonCachedInput: 2_000_000,
       cacheRead: 189_000_000,
       outputTokens: 345_678,
       inputCost: 12.34,
       outputCost: 5.66,
+      ledger: { totalCost: 18, pending: false, projected: false },
     }
     const text = collectText(render(harness, injected))
 
@@ -422,131 +427,10 @@ describe("familyTotals prop", () => {
     const injected = { ...ZERO_TOTALS, outputTokens: 321 }
     const text = collectText(render(harness, () => injected))
 
-    expect(getComputeCalls()).toBe(0)
     expect(text.some((line) => line.includes("321 tokens"))).toBe(true)
   })
 
-  it("falls back to aggregation when the accessor returns null", () => {
-    const harness = makeHarness({
-      config: "anthropic/claude",
-      messages: [{ type: "assistant", tokens: { input: 1 } }],
-    })
-    render(harness, () => null)
-
-    expect(getComputeCalls()).toBe(1)
-  })
-
-  it("reuses a provided pricing index instead of rebuilding it from the catalog", () => {
-    // The catalog is empty, so a rebuilt index would report $0. The provided
-    // index (built once by the DB wrapper) must be the one the aggregation
-    // resolves per message.
-    const harness = makeHarness({
-      config: "p/m",
-      messages: [
-        {
-          type: "assistant",
-          model: { id: "m", providerID: "p" },
-          tokens: { input: 1_000_000, output: 1_000_000, cache: { read: 0, write: 0 } },
-          cost: 3,
-        },
-      ],
-    })
-    // Input 1× / output 2× per token, so the provider-reported $3 splits 1/2.
-    const entry = { providerID: "p", modelID: "m", input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }
-    const provided = {
-      exact: new Map([[`p\u0000m`, entry]]),
-      byModel: new Map([["m", entry]]),
-    }
-
-    const text = collectText(render(harness, undefined, provided))
-
-    expect(text.some((line) => line.includes("↑ 1,000,000 tokens"))).toBe(true)
-    expect(text.some((line) => line.includes("$1.00"))).toBe(true)
-    expect(text.some((line) => line.includes("$2.00"))).toBe(true)
-    expect(text.some((line) => line.includes("$3.00"))).toBe(true)
-  })
 })
-
-// ─── Throttled totals fingerprint ──────────────────────────────────────────
-
-describe("totals throttle", () => {
-  it("computes immediately, then coalesces changes into a trailing recompute", () => {
-    const harness = makeHarness({ config: "anthropic/claude", messages: [] })
-    render(harness)
-    expect(getComputeCalls()).toBe(1)
-
-    const timers: Array<{ fn: () => void; ms: number }> = []
-    const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms: number) => {
-      timers.push({ fn, ms })
-      return timers.length as unknown as ReturnType<typeof setTimeout>
-    }) as typeof setTimeout)
-
-    try {
-      // First change inside the 200ms window: schedule, don't recompute.
-      harness.setMessages([{ type: "assistant", tokens: { input: 1 } }])
-      expect(getComputeCalls()).toBe(1)
-      expect(timers).toHaveLength(1)
-      expect(timers[0].ms).toBe(200)
-
-      // Further changes in the same window must not schedule a second timer.
-      harness.setMessages([{ type: "assistant", tokens: { input: 2 } }])
-      harness.setMessages([{ type: "assistant", tokens: { input: 3 } }])
-      expect(timers).toHaveLength(1)
-
-      // Trailing edge fires: one recompute with the latest fingerprint.
-      now += 200
-      timers[0].fn()
-      expect(getComputeCalls()).toBe(2)
-
-      // A change after the window recomputes immediately (leading edge).
-      now += 200
-      harness.setMessages([{ type: "assistant", tokens: { input: 4 } }])
-      expect(getComputeCalls()).toBe(3)
-      expect(timers).toHaveLength(1)
-    } finally {
-      setTimeoutSpy.mockRestore()
-    }
-  })
-
-  it("schedules the trailing recompute for the remaining window time", () => {
-    const harness = makeHarness({ config: "anthropic/claude", messages: [] })
-    render(harness)
-    expect(getComputeCalls()).toBe(1)
-
-    const timers: Array<{ fn: () => void; ms: number }> = []
-    const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms: number) => {
-      timers.push({ fn, ms })
-      return timers.length as unknown as ReturnType<typeof setTimeout>
-    }) as typeof setTimeout)
-
-    try {
-      now += 50
-      harness.setMessages([{ type: "assistant", tokens: { input: 1 } }])
-      expect(timers).toHaveLength(1)
-      expect(timers[0].ms).toBe(150)
-      expect(getComputeCalls()).toBe(1)
-    } finally {
-      setTimeoutSpy.mockRestore()
-    }
-  })
-
-  it("does not rebuild when a content-only delta leaves the fingerprint unchanged", () => {
-    const harness = makeHarness({
-      config: "anthropic/claude",
-      messages: [{ type: "assistant", tokens: { input: 10 }, content: [{ type: "text", text: "a" }] }],
-    })
-    render(harness)
-    expect(getComputeCalls()).toBe(1)
-
-    // Streaming replaces `content` but keeps token/cost numbers identical.
-    harness.setMessages([{ type: "assistant", tokens: { input: 10 }, content: [{ type: "text", text: "a".repeat(5000) }] }])
-
-    // No new fingerprint → the trailing timer is never even scheduled.
-    expect(getComputeCalls()).toBe(1)
-  })
-})
-
-// ─── Reactive model switch (quota store) ────────────────────────────────────
 
 describe("reactive model switch", () => {
   it("follows a mid-session prompt switch across Copilot, Go and none", async () => {
@@ -572,6 +456,15 @@ describe("reactive model switch", () => {
     harness.setPrompt(null)
     expect(store.getActiveQuotaKind()).toBeNull()
   })
+})
+
+it("keeps Copilot's quota count and percentage in sync without double-counting overage", async () => {
+  quotaState.copilotImpl = async () => ({ percentRemaining: 0, entitlement: 100, remaining: -15,
+    overageCount: 15, overagePermitted: true, unlimited: false, planType: "paid", quotaType: "ai_credits" })
+  await store.refreshCopilotQuota()
+  const text = collectText(render(makeHarness({ config: "github-copilot/copilot" }))).join("")
+  expect(text).toContain("115.0% used")
+  expect(text).toContain("115 / 100 AI Credits")
 })
 
 // ─── Compaction refresh ────────────────────────────────────────────────────

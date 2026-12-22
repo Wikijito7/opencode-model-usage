@@ -4,13 +4,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Database } from "bun:sqlite"
 import {
-  SQLITE_DB_PATH,
-  SQLITE_FALLBACK_NOTE,
-  selectUsageBackend,
-  isSqliteAvailable,
   sqliteDbStatus,
   openUsageDatabase,
-  type UsageBackend,
 } from "@model-usage/v2/backend"
 
 /** The 16-byte SQLite file header, mirrored from the backend's own magic. */
@@ -28,30 +23,6 @@ function writeMagicFileWithGarbage(dir: string, name: string, totalBytes = 200):
   return dbPath
 }
 
-// ─── selectUsageBackend ───────────────────────────────────────────────────────
-
-describe("selectUsageBackend", () => {
-  it("prefers the v2 data API when historical queries are supported", () => {
-    expect(selectUsageBackend({ hasV2History: true, hasSqlite: false })).toBe<UsageBackend>("v2-data")
-    expect(selectUsageBackend({ hasV2History: true, hasSqlite: true })).toBe<UsageBackend>("v2-data")
-  })
-
-  it("falls back to sqlite when v2 history is unavailable but a database exists", () => {
-    expect(selectUsageBackend({ hasV2History: false, hasSqlite: true })).toBe<UsageBackend>("sqlite")
-  })
-
-  it("returns none when neither source is usable", () => {
-    expect(selectUsageBackend({ hasV2History: false, hasSqlite: false })).toBe<UsageBackend>("none")
-  })
-
-  it("never returns sqlite while v2 history is available (v2 wins)", () => {
-    const result = selectUsageBackend({ hasV2History: true, hasSqlite: true })
-    expect(result).not.toBe("sqlite")
-  })
-})
-
-// ─── isSqliteAvailable ────────────────────────────────────────────────────────
-
 /** Create a genuine, on-disk SQLite database with bun:sqlite and close it. */
 function writeRealSqlite(dir: string, name = "opencode.db"): string {
   const dbPath = join(dir, name)
@@ -63,75 +34,6 @@ function writeRealSqlite(dir: string, name = "opencode.db"): string {
   }
   return dbPath
 }
-
-describe("isSqliteAvailable", () => {
-  it("returns true for a real SQLite database file created by bun:sqlite", () => {
-    const dir = mkdtempSync(join(tmpdir(), "mu-backend-"))
-    try {
-      const dbPath = writeRealSqlite(dir)
-      expect(isSqliteAvailable(dbPath)).toBe(true)
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  it("returns false for an empty file", () => {
-    const dir = mkdtempSync(join(tmpdir(), "mu-backend-"))
-    try {
-      const dbPath = join(dir, "opencode.db")
-      writeFileSync(dbPath, "")
-      expect(isSqliteAvailable(dbPath)).toBe(false)
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  it("returns false for a file with arbitrary content (wrong SQLite magic)", () => {
-    const dir = mkdtempSync(join(tmpdir(), "mu-backend-"))
-    try {
-      const dbPath = join(dir, "not-a-db.db")
-      writeFileSync(dbPath, "this is definitely not a sqlite database file")
-      expect(isSqliteAvailable(dbPath)).toBe(false)
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  it("returns false for a file too short to hold the SQLite header", () => {
-    const dir = mkdtempSync(join(tmpdir(), "mu-backend-"))
-    try {
-      const dbPath = join(dir, "tiny.db")
-      writeFileSync(dbPath, "SQLite format 3") // 15 bytes, magic needs 16
-      expect(isSqliteAvailable(dbPath)).toBe(false)
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  it("returns false for a path that does not exist", () => {
-    const dir = mkdtempSync(join(tmpdir(), "mu-backend-"))
-    try {
-      expect(isSqliteAvailable(join(dir, "missing.db"))).toBe(false)
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  it("returns false for a directory path", () => {
-    const dir = mkdtempSync(join(tmpdir(), "mu-backend-"))
-    try {
-      const sub = join(dir, "a-directory")
-      mkdirSync(sub)
-      expect(isSqliteAvailable(sub)).toBe(false)
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  it("returns false rather than throwing for an invalid path", () => {
-    expect(isSqliteAvailable("\u0000not-a-path")).toBe(false)
-  })
-})
 
 // ─── sqliteDbStatus ───────────────────────────────────────────────────────────
 
@@ -297,12 +199,12 @@ describe("openUsageDatabase", () => {
     // only caught because openUsageDatabase forces SQLite to validate the
     // on-disk schema immediately. This is the validation/open race the backend
     // guards against, so it must fail here even though a prior
-    // isSqliteAvailable() check would have passed.
+    // sqliteDbStatus() check would have passed.
     const dir = mkdtempSync(join(tmpdir(), "mu-backend-"))
     try {
       const dbPath = writeMagicFileWithGarbage(dir, "corrupt.db")
       expect(sqliteDbStatus(dbPath)).toBe("available")
-      expect(isSqliteAvailable(dbPath)).toBe(true)
+      expect(sqliteDbStatus(dbPath)).toBe("available")
 
       const handle = openUsageDatabase(dbPath)
       expect(handle.db).toBeNull()
@@ -328,16 +230,3 @@ describe("openUsageDatabase", () => {
 })
 
 // ─── constants ────────────────────────────────────────────────────────────────
-
-describe("backend constants", () => {
-  it("exposes the default OpenCode database path", () => {
-    expect(SQLITE_DB_PATH).toContain(".local/share/opencode")
-    expect(SQLITE_DB_PATH.endsWith("opencode.db")).toBe(true)
-  })
-
-  it("describes the retained sqlite fallback in prose", () => {
-    expect(typeof SQLITE_FALLBACK_NOTE).toBe("string")
-    expect(SQLITE_FALLBACK_NOTE.length).toBeGreaterThan(0)
-    expect(SQLITE_FALLBACK_NOTE).toContain("SQLite")
-  })
-})

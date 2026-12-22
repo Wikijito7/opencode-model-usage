@@ -1,34 +1,18 @@
 /** @jsxImportSource @opentui/solid */
-/**
- * model-usage — v2 `/usage` dialog.
- *
- * Port of the v1 usage dialog onto the OpenCode 2.0.27 TUI plugin API. All
- * host interaction goes through the wlib `WlibHost` adapter (commands, key
- * layers, dialogs, theme, renderer), so the dialog body is unchanged apart from
- * the adapter calls.
- *
- * ## Data backend
- *
- * `/usage` aggregates historical per-model usage over arbitrary month/week/day
- * periods. The v2 data API is current-session scoped and does not expose this
- * aggregation, so the retained read-only SQLite fallback (`db.ts`) is used. The
- * backend choice, availability, and database opening live in `./backend`; this
- * dialog degrades to an explicit "unavailable" view when no database is present
- * (never a silent break) and never imports `bun:sqlite` itself.
- */
+/** OpenCode v2 usage dialog. History is read by the usage ledger worker. */
 
 import type { Plugin } from "@opencode/plugin/tui"
 import type { WlibHost } from "../wlib/src/host/types"
 
-import { onMount, onCleanup, createSignal, createEffect, createMemo } from "solid-js"
-import { getMonthInfo, isCurrentMonth, getWeekMonday, getWeekInfo, computeMinOffsets, getDaysInMonth, getDayOfMonth } from "../helpers/dates"
+import { onCleanup, createSignal, createEffect, createMemo } from "solid-js"
+import { getMonthInfo, getWeekMonday, getWeekInfo, computeMinOffsets, getDaysInMonth, getDayOfMonth } from "../helpers/dates"
 import { resolveProjection } from "../helpers/projection"
 import { log } from "../helpers/debug"
 import { fmt, fmtCost, fmtCostPerMillion, buildBar, fmtCompact, formatPercentDiff } from "../helpers/format"
-import type { UsageData } from "../types"
-import { getEarliestUsageDate, fetchRawRows, queryUsage, queryDailyTotals, fetchRootSessionTimestamps, queryTopSessions, type PeriodStats, type TopSession } from "../db"
+import { MAX_MODELS } from "../db"
 import { openAnalyze } from "./analyze"
-import { sortModels, costPerMillion, modelTokenTotal, type ModelSortKey } from "../helpers/models"
+import { sortModels, costPerMillion, type ModelSortKey } from "../helpers/models"
+import { v2ModelTokenTotal } from "../helpers/usage-accounting"
 import { makeScrollState } from "../wlib/src/core/scroll"
 import { registerDialogKeyLayer, type KeyBinding } from "../wlib/src/core/keys"
 import { registerSlashCommand } from "../wlib/src/core/command"
@@ -42,13 +26,17 @@ import { CopiedFlash } from "../wlib/src/ui/copied-flash"
 import { buildExport, buildExportData, type ExportPeriod } from "../helpers/export/usage"
 import { useDialogSizing } from "../wlib/src/ui/dialog"
 import { toggleSessionSort, clampScrollTop } from "../helpers/session-sort"
-import { SQLITE_DB_PATH, SQLITE_FALLBACK_NOTE, sqliteDbStatus, selectUsageBackend, openUsageDatabase } from "./backend"
-
-import { MS_PER_DAY, CACHE_TTL_MS, PREFETCH_DELAY_MS, type CachePeriod, getMonthCache, flushDiskSave, updateMonthCache, getCachedEarliestTs, setCachedEarliestTs, getCachedMonths, findNullCountMonths } from "../cache"
-import { type Granularity, type TrendsMode, buildHierarchy, computeUsageDataFromRows, findPreviousPeriodTotal, computeTrendSeries, modelCacheKey, prefetchTarget, resolveTrendsMode, usageDataBilledTokens, usageDataTotalTokens, findAccountingStaleMonths, isAccountingStale } from "../usage-domain"
+import { MS_PER_DAY } from "../helpers/dates"
+import { type Granularity, type TrendsMode, resolveTrendsMode } from "../usage-domain"
+import type { LedgerHistoryResult, LedgerPeriodRequest } from "./ledger-history"
+import type { UsageLedgerClient } from "./usage-ledger-client"
 import { PLUGIN_NAME, PLUGIN_VERSION } from "../version"
 
-export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
+const USAGE_LOADING_GRACE_MS = 500
+
+export function registerUsageCommand(context: Plugin.Context, host: WlibHost,
+  ledger: Pick<UsageLedgerClient, "cachedHistory" | "history" | "rescan" | "subscribe" | "conversationModels">,
+) {
   registerSlashCommand(host, {
     // Namespaced id + slash: OpenCode v2 owns `usage.show` / `/usage` for its
     // native Console-limits dialog, and the keymap dedupes by id (first wins).
@@ -57,64 +45,9 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
     slashName: USAGE_COMMAND.slash,
     key: { key: USAGE_COMMAND.key, desc: USAGE_COMMAND.description },
     async run() {
-      const dbPath = SQLITE_DB_PATH
       const now = new Date()
 
       const { fg, muted, red, panel, primary } = host.theme()
-
-      // Historical aggregation is only available from the retained SQLite
-      // fallback on 2.0.27; the v2 data API does not expose it. Availability
-      // and opening are owned by the backend boundary, not this dialog.
-      const dbStatus = sqliteDbStatus(dbPath)
-      const backend = selectUsageBackend({ hasV2History: false, hasSqlite: dbStatus === "available" })
-      log("[mu:usage] backend", backend, "dbStatus", dbStatus, "-", SQLITE_FALLBACK_NOTE)
-
-      if (backend !== "sqlite") {
-        // Distinguish a missing database from one that exists but is malformed
-        // or unreadable, so the empty state tells the truth instead of always
-        // blaming a missing file.
-        const reason =
-          dbStatus === "unreadable"
-            ? "The OpenCode database exists but could not be read (permissions or I/O error)."
-            : dbStatus === "malformed"
-              ? "The OpenCode database file exists but is not a valid SQLite database."
-              : "No OpenCode database was found at the expected location."
-        host.dialog.show(() => (
-          <box paddingLeft={2} paddingRight={2} paddingBottom={1} flexDirection="column" gap={1}>
-            <box flexDirection="row" justifyContent="space-between">
-              <box flexDirection="row" gap={1}>
-                <text fg={fg}><b>Usage</b></text>
-                <text fg={muted}>{"\u2014"} Data unavailable</text>
-              </box>
-              <text fg={muted}>esc</text>
-            </box>
-            <box flexDirection="column" gap={1}>
-              <text fg={red}><b>Usage Data Unavailable</b></text>
-              <text fg={muted}>{reason}</text>
-              <text fg={muted}>{`Looked for: ${dbPath}`}</text>
-            </box>
-          </box>
-        ))
-        host.dialog.set({ size: "medium" })
-        return
-      }
-
-      // Opening SQLite validates the header and schema, and the first cache
-      // read loads `.usage-cache.json` from disk. Both are deferred past the
-      // first paint (see `onMount` below): the dialog renders its loading state
-      // immediately and the database is opened on the next tick.
-      let db: ReturnType<typeof openUsageDatabase>["db"] = null
-      let dbOpenAttempted = false
-      let dbOpenError: string | null = null
-      function ensureDb(): boolean {
-        if (db) return true
-        if (dbOpenAttempted) return false
-        dbOpenAttempted = true
-        const opened = openUsageDatabase(dbPath)
-        db = opened.db
-        if (!db) dbOpenError = opened.error ?? "Unknown error"
-        return db !== null
-      }
 
       let cleanedUp = false
 
@@ -132,7 +65,6 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
       const [weekOffset, setWeekOffset] = createSignal(0)
       const [dayOffset, setDayOffset] = createSignal(0)
       const [sortKey, setSortKey] = createSignal<ModelSortKey>("tokens")
-      const [periodStats, setPeriodStats] = createSignal<PeriodStats | null>(null)
       const [showTrends, setShowTrends] = createSignal(false)
       const [trendsMode, setTrendsMode] = createSignal<TrendsMode>(resolveTrendsMode(process.env.OPENCODE_MODEL_USAGE_TRENDS_MODE))
       // Follow mode must keep ending at the live clock, so the trends memo reads
@@ -141,23 +73,20 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
       // period's end) and ignores the tick, so the window stays frozen.
       const [trendsClock, setTrendsClock] = createSignal(Date.now())
       const [trendsLockAnchor, setTrendsLockAnchor] = createSignal(Date.now())
-      const TRENDS_TICK_MS = 30_000
-      const scheduleTrendsTick = () => {
-        setTimeout(() => {
+      let trendsTimer: ReturnType<typeof setTimeout> | undefined
+      function scheduleTrendsTick() {
+        trendsTimer = setTimeout(() => {
           if (cleanedUp) return
-          setTrendsClock(Date.now())
+          if (showTrends() && trendsMode() === "follow") {
+            setTrendsClock(Date.now())
+            void loadData()
+          }
           scheduleTrendsTick()
-        }, TRENDS_TICK_MS)
+        }, 30_000)
       }
       const [showHelp, setShowHelp] = createSignal(false)
       const [sessionView, setSessionView] = createSignal(false)
-      const [topSessions, setTopSessions] = createSignal<TopSession[]>([])
       const [selectedSessionIdx, setSelectedSessionIdx] = createSignal(0)
-      const fetchDailyTotals = (s: number, e: number) => {
-        if (!db) return []
-        const r = queryDailyTotals(db, s, e)
-        return "error" in r ? [] : r
-      }
       const scroll = makeScrollState(createSignal)
 
       // Content height is only measurable after the scrollbox has rendered the
@@ -209,402 +138,104 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         }
       }
 
-      // Trends follow the live clock by default; in "lock" mode the window is
-      // anchored to the currently selected period so older periods rewind it.
-      // Follow reads the ticking clock signal (live); lock reads the anchor
-      // captured when the mode was engaged (frozen across ticks).
-      const computeTrends = () => {
-        const { startMs, endMs } = computeWindow()
-        const referenceNow = trendsMode() === "lock" ? trendsLockAnchor() : Math.max(trendsClock(), Date.now())
-        return computeTrendSeries(granularity(), referenceNow, getMonthCache, fetchDailyTotals, {
-          mode: trendsMode(),
-          periodStartMs: startMs,
-          periodEndMs: endMs,
-        })
+      const offsetFor = (gran: Granularity) => gran === "month" ? monthOffset() : gran === "week" ? weekOffset() : dayOffset()
+      const requestedWindow = () => ({ ...computeWindow(), gran: granularity(), offset: offsetFor(granularity()) })
+      type ReadyHistory = Extract<LedgerHistoryResult, { kind: "ready" }>
+      const [displayed, setDisplayed] = createSignal<{
+        window: ReturnType<typeof requestedWindow>
+        result: ReadyHistory
+        sessionSort: "tokens" | "cost"
+        trendsMode: TrendsMode
+      }>()
+      const visibleWindow = () => displayed()?.window ?? requestedWindow()
+      const periodStats = () => displayed()?.result.stats
+      const topSessions = () => displayed()?.result.sessions ?? []
+      const [phase, setPhase] = createSignal<"loading" | "indexing" | "ready" | "error">("loading")
+      const [showLoading, setShowLoading] = createSignal(false)
+      let loadSeq = 0
+      let requestedKey = ""
+      let refreshTimer: ReturnType<typeof setTimeout> | undefined
+      let loadingTimer: ReturnType<typeof setTimeout> | undefined
+      let unsubscribeLedger: (() => void) | undefined
+
+      function scheduleLedgerRefresh(ids: readonly string[] | null) {
+        if (cleanedUp || (ids !== null && phase() === "indexing")) return
+        clearTimeout(refreshTimer)
+        refreshTimer = setTimeout(() => { void loadData() }, 100)
       }
-      const trendSeries = createMemo(() => {
-        if (!showTrends()) return null
-        return computeTrends()
-      })
 
-      const [viewState, setViewState] = createSignal<"loading" | "error" | UsageData>("loading")
-      const [errorMsg, setErrorMsg] = createSignal<string>("")
-      const [hasLoadedOnce, setHasLoadedOnce] = createSignal(false)
-      const [diffInfo, setDiffInfo] = createSignal<{ arrow: string; text: string }>({ arrow: "\u2014", text: "\u2014" })
-
-      const modelCache = new Map<string, UsageData>()
-      // Week/day views are built directly from raw rows (no month hierarchy),
-      // so their session/message counts are cached alongside the model data.
-      const statsCache = new Map<string, PeriodStats>()
-      const prefetching = new Set<string>()
-      // Background refreshes already in flight, keyed by modelCacheKey, so a
-      // stale closed month cannot queue duplicate DB scans on every repaint.
-      const refreshing = new Set<string>()
-
-      /**
-       * Drop cached week/day views that fall inside a month that was just
-       * recomputed, so the next load rebuilds them from the fresh hierarchy
-       * instead of painting values derived from the stale (zero-filled) month.
-       */
-      function dropSubPeriodCache(monthStart: number, monthEnd: number) {
-        for (const key of [...modelCache.keys()]) {
-          if (!key.startsWith("week:") && !key.startsWith("day:")) continue
-          const ms = Number(key.slice(key.indexOf(":") + 1))
-          if (ms >= monthStart && ms < monthEnd) modelCache.delete(key)
+      function historyRequest(window: ReturnType<typeof requestedWindow>): LedgerPeriodRequest {
+        const { startMs, endMs, gran } = window
+        const first = new Date(startMs)
+        const previousStartMs = gran === "month" ? Date.UTC(first.getUTCFullYear(), first.getUTCMonth() - 1, 1)
+          : startMs - (gran === "week" ? 7 : 1) * MS_PER_DAY
+        const mode = trendsMode()
+        return { startMs, endMs, previousStartMs, granularity: gran, trendsMode: mode,
+          referenceNow: mode === "lock" ? trendsLockAnchor() : Math.max(trendsClock(), Date.now()),
+          sessionSort: sortKey() === "tokens" ? "tokens" : "cost",
         }
       }
 
-      // One-at-a-time backfill queue: stale months (missing counts and months
-      // aggregated by an older accounting model) must not all scan the DB in
-      // the same tick (each build is a raw-row read + a session scan). The
-      // queue drains sequentially across ticks.
-      const backfillQueue: CachePeriod[] = []
-      const backfillQueued = new Set<number>()
-      let backfillRunning = false
-      let backfillTimer: ReturnType<typeof setTimeout> | null = null
-
-      function computeAndSetDiff(startMs: number, currentTotal: number) {
-        const prev = findPreviousPeriodTotal(startMs, granularity(), getMonthCache)
-        setDiffInfo(formatPercentDiff(currentTotal, prev))
+      function commitView(window: ReturnType<typeof requestedWindow>, request: LedgerPeriodRequest, result: ReadyHistory) {
+        const previous = displayed()?.window
+        const moved = previous && (previous.gran !== window.gran || previous.startMs !== window.startMs || previous.endMs !== window.endMs)
+        // Publish the label, data, comparison, and chart together. A delayed or
+        // failed request must never clear the previous period or relabel its totals.
+        setDisplayed({ window, result, sessionSort: request.sessionSort ?? "tokens", trendsMode: request.trendsMode })
+        if (moved) scroll.scrollToTop()
+        setSelectedSessionIdx((idx) => moved ? 0 : Math.min(idx, Math.max(0, result.sessions.length - 1)))
+        const offsets = computeMinOffsets(result.earliestTs, now)
+        setMinMonthOffset(offsets.minMonthOffset)
+        setMinWeekOffset(offsets.minWeekOffset)
+        setMinDayOffset(offsets.minDayOffset)
       }
 
-      function resolvePeriodStats(startMs: number, gran: Granularity): PeriodStats | null {
-        if (gran === "month") {
-          const mc = getMonthCache(startMs)
-          if (mc && mc.sessionCount != null && mc.messageCount != null) {
-            return { sessions: mc.sessionCount, messages: mc.messageCount }
-          }
-        } else {
-          const monthStart = Date.UTC(new Date(startMs).getUTCFullYear(), new Date(startMs).getUTCMonth(), 1)
-          const mc = getMonthCache(monthStart)
-          const list = gran === "week" ? mc?.weeks : mc?.days
-          const cached = list?.find(p => p.startMs === startMs)
-          if (cached && cached.sessionCount != null && cached.messageCount != null) {
-            return { sessions: cached.sessionCount, messages: cached.messageCount }
-          }
+      async function loadData() {
+        if (cleanedUp) return
+        const seq = ++loadSeq
+        const window = requestedWindow()
+        const { startMs, endMs, gran } = window
+        const request = historyRequest(window)
+        const key = `${gran}:${startMs}:${endMs}`
+        if (key !== requestedKey || phase() === "ready" || phase() === "error") {
+          requestedKey = key
+          clearTimeout(loadingTimer)
+          setShowLoading(false)
+          setPhase("loading")
+          loadingTimer = setTimeout(() => {
+            if (!cleanedUp && requestedKey === key) setShowLoading(true)
+          }, USAGE_LOADING_GRACE_MS)
         }
-        return null
-      }
-
-      /**
-       * Build one month from a SINGLE raw-row read plus one session scan.
-       *
-       * Returns the month's aggregated `UsageData` so a month view can reuse
-       * the same rows for its model totals instead of issuing a separate
-       * `queryUsage` scan over the identical window.
-       */
-      function buildMonthData(monthStart: number, monthEnd: number): UsageData | null {
-        if (!db) return null
-        const rowsResult = fetchRawRows(db, monthStart, monthEnd)
-        if ("error" in rowsResult) return null
-        const sessResult = fetchRootSessionTimestamps(db, monthStart, monthEnd)
-        const sessionTimes = "error" in sessResult ? [] : sessResult
-        const period = buildHierarchy(rowsResult, sessionTimes, monthStart, monthEnd)
-        updateMonthCache(period)
-        dropSubPeriodCache(monthStart, monthEnd)
-        const stats = resolvePeriodStats(monthStart, "month")
-        if (stats) statsCache.set(modelCacheKey("month", monthStart), stats)
-        return usageDataFromPeriod(period)
-      }
-
-      /**
-       * Convert a cached period (month, week or day) into the dialog's
-       * `UsageData`, including the cache/reasoning accounting fields.
-       */
-      function usageDataFromPeriod(period: CachePeriod): UsageData {
-        return {
-          models: period.models ?? [],
-          totalInput: period.inputTokens,
-          totalOutput: period.outputTokens,
-          totalCacheRead: period.cacheReadTokens ?? 0,
-          totalCacheWrite: period.cacheWriteTokens ?? 0,
-          totalReasoning: period.reasoningTokens ?? 0,
-          totalCost: period.totalCost,
+        const onScreen = displayed()?.window
+        const moved = !onScreen || onScreen.gran !== gran || onScreen.startMs !== startMs || onScreen.endMs !== endMs
+        // Keep the current view until a week/day navigation has one settled
+        // result. A saved or legacy preview here can cause a second visible swap.
+        const waitForSettledPeriod = gran !== "month" && moved
+        if (moved && !waitForSettledPeriod) {
+          const cached = ledger.cachedHistory(request, !sessionView())
+          if (cached) commitView(window, request, cached)
         }
-      }
-
-      /**
-       * Build a week/day view from a SINGLE raw-row scan (plus one cheap
-       * session scan). This replaces the old `queryUsage` + hierarchy build,
-       * which scanned the same message rows twice.
-       */
-      function buildPeriodData(startMs: number, endMs: number, gran: Granularity): UsageData | null {
-        if (!db) return null
-        const rowsResult = fetchRawRows(db, startMs, endMs)
-        if ("error" in rowsResult) return null
-        const usage = computeUsageDataFromRows(rowsResult)
-        const sessResult = fetchRootSessionTimestamps(db, startMs, endMs)
-        const sessionTimes = "error" in sessResult ? [] : sessResult
-        const stats = { sessions: sessionTimes.length, messages: rowsResult.length }
-        statsCache.set(modelCacheKey(gran, startMs), stats)
-        setPeriodStats(stats)
-        return usage
-      }
-
-      function buildAndCacheMonth(monthStart: number, monthEnd: number): UsageData | null {
-        return buildMonthData(monthStart, monthEnd)
-      }
-
-      function runNextBackfill() {
-        if (backfillRunning || cleanedUp || !db) return
-        const next = backfillQueue.shift()
-        if (!next) return
-        backfillRunning = true
-        backfillTimer = setTimeout(() => {
-          backfillTimer = null
-          try {
-            if (cleanedUp || !db) return
-            const built = buildAndCacheMonth(next.startMs, next.endMs)
-            if (built) {
-              // Keep the in-memory view cache in sync so navigating to this
-              // month later paints the recomputed split without a DB hit, and
-              // refresh the visible frame if this month is the one on screen.
-              const monthKey = modelCacheKey("month", next.startMs)
-              modelCache.set(monthKey, built)
-              const current = computeWindow()
-              const gran = granularity()
-              if (gran === "month" && current.startMs === next.startMs) {
-                setViewState(built)
-                computeAndSetDiff(next.startMs, usageDataBilledTokens(built))
-              }
-              const stats = resolvePeriodStats(current.startMs, gran) ?? statsCache.get(modelCacheKey(gran, current.startMs)) ?? null
-              setPeriodStats(stats)
-            }
-          } finally {
-            backfillQueued.delete(next.startMs)
-            backfillRunning = false
-            // Yield between months so the next scan cannot pile onto this tick.
-            runNextBackfill()
-          }
-        }, 0)
-      }
-
-      /**
-       * Queue every cached month that needs a rebuild from raw rows.
-       *
-       * Covers two independent sources of stale closed-month data:
-       * - null/missing message+session counts (v4→v5 migration);
-       * - months aggregated by an older accounting model, including the
-       *   zero-filled ones a cache-version migration leaves behind. These are
-       *   never refreshed by the current-month TTL, so without this they keep
-       *   showing the old billed/cache split forever.
-       *
-       * Runs off the paint path (deferred caller + per-month setTimeout) and is
-       * deduped against the in-flight queue.
-       */
-      function backfillStaleMonths() {
-        if (!db) return
-        const nowMs = Date.now()
-        const earliest = getCachedEarliestTs()
-        const months = getCachedMonths()
-        const pending = [...findNullCountMonths(months), ...findAccountingStaleMonths(months)]
-        for (const month of pending) {
-          if (backfillQueued.has(month.startMs)) continue
-          // Future months have no data; months ending before the first usage
-          // row cannot have counts either. Skipping them avoids pointless scans.
-          if (month.startMs > nowMs) continue
-          if (earliest != null && month.endMs <= earliest) continue
-          backfillQueued.add(month.startMs)
-          backfillQueue.push(month)
-        }
-        runNextBackfill()
-      }
-
-      function schedulePrefetch(startMs: number, endMs: number, gran: Granularity) {
-        setTimeout(() => {
-          if (cleanedUp || !db) return
-          const { nextStart, nextEnd, nextKey } = prefetchTarget(startMs, gran)
-          if (modelCache.has(nextKey) || prefetching.has(nextKey)) return
-          // A future period has no rows; don't spend a scan on it.
-          if (nextStart > Date.now()) return
-          const earliest = getCachedEarliestTs()
-          if (earliest != null && nextEnd <= earliest) return
-          prefetching.add(nextKey)
-          try {
-            const adjResult = queryUsage(db, nextStart, nextEnd)
-            if (!("error" in adjResult)) {
-              modelCache.set(nextKey, adjResult)
-            }
-          } finally {
-            prefetching.delete(nextKey)
-          }
-        }, PREFETCH_DELAY_MS)
-      }
-
-      function runQueryPipeline(startMs: number, endMs: number, gran: Granularity, background: boolean = false) {
-        if (!db) return
-
-        // Month view: one row scan produces both the model totals and the
-        // cached hierarchy (weeks/days/message+session counts). Week/day views
-        // get the same single-scan treatment via `buildPeriodData` below
-        // instead of `queryUsage` + a second hierarchy scan.
-        const usageData = gran === "month"
-          ? buildMonthData(startMs, endMs)
-          : buildPeriodData(startMs, endMs, gran)
-
-        if (usageData) {
-          modelCache.set(modelCacheKey(gran, startMs), usageData)
-          setViewState(usageData)
-          if (gran === "month") {
-            setPeriodStats(resolvePeriodStats(startMs, gran))
-          }
-          computeAndSetDiff(startMs, usageDataBilledTokens(usageData))
-          if (!hasLoadedOnce()) setHasLoadedOnce(true)
-          // Month prefetch is cheap and useful; week/day views intentionally
-          // stay a single scan (no background `queryUsage` over the same rows).
-          if (gran === "month") schedulePrefetch(startMs, endMs, gran)
-          scheduleOverflowCheck()
+        const result = await ledger.history(request)
+        if (cleanedUp || seq !== loadSeq) return
+        if (!result) {
+          clearTimeout(loadingTimer)
+          loadingTimer = undefined
+          setPhase("error")
           return
         }
-
-        // Month build failed: `queryUsage` surfaces a readable error on failure.
-        const usageResult = queryUsage(db, startMs, endMs)
-        if ("error" in usageResult) {
-          if (!background) {
-            setErrorMsg(usageResult.error)
-            setViewState("error")
-            if (!hasLoadedOnce()) setHasLoadedOnce(true)
-          }
+        if (result.kind === "indexing" || (waitForSettledPeriod && result.refreshing)) {
+          setPhase("indexing")
           return
         }
-        const fallbackData = usageResult
-        modelCache.set(modelCacheKey(gran, startMs), fallbackData)
-        setViewState(fallbackData)
-        computeAndSetDiff(startMs, usageDataBilledTokens(fallbackData))
-        if (!hasLoadedOnce()) setHasLoadedOnce(true)
-        if (gran === "month") schedulePrefetch(startMs, endMs, gran)
+        commitView(window, request, result)
+        if (result.refreshing) setPhase("indexing")
+        else {
+          clearTimeout(loadingTimer)
+          loadingTimer = undefined
+          setPhase("ready")
+        }
         scheduleOverflowCheck()
       }
-
-      function refreshInBackground(startMs: number, endMs: number, gran: Granularity) {
-        const key = modelCacheKey(gran, startMs)
-        if (refreshing.has(key)) return
-        refreshing.add(key)
-        setTimeout(() => {
-          refreshing.delete(key)
-          if (cleanedUp || !db) return
-          runQueryPipeline(startMs, endMs, gran, true)
-        }, 0)
-      }
-
-      /** A week/day period is stale when either it or its parent month is. */
-      function periodIsAccountingStale(month: CachePeriod | undefined, period: CachePeriod): boolean {
-        return isAccountingStale(period) || (!!month && isAccountingStale(month))
-      }
-
-      /** Whether the cached period for the current view predates the accounting model. */
-      function cachedPeriodIsAccountingStale(startMs: number, gran: Granularity): boolean {
-        if (gran === "month") {
-          const cached = getMonthCache(startMs)
-          return !!cached && isAccountingStale(cached)
-        }
-        const monthStart = Date.UTC(new Date(startMs).getUTCFullYear(), new Date(startMs).getUTCMonth(), 1)
-        const month = getMonthCache(monthStart)
-        const list = gran === "week" ? month?.weeks : month?.days
-        const period = list?.find(p => p.startMs === startMs)
-        return !!period && periodIsAccountingStale(month, period)
-      }
-
-      function loadData(forceRefresh: boolean = false) {
-        const { startMs, endMs } = computeWindow()
-        const gran = granularity()
-        loadSessionData()
-        const cacheKey = modelCacheKey(gran, startMs)
-        const cachedStats = resolvePeriodStats(startMs, gran) ?? statsCache.get(cacheKey) ?? null
-        setPeriodStats(cachedStats)
-
-        if (!forceRefresh) {
-          const cachedModelData = modelCache.get(cacheKey)
-          if (cachedModelData) {
-            setViewState(cachedModelData)
-            const currentTotal = usageDataBilledTokens(cachedModelData)
-            computeAndSetDiff(startMs, currentTotal)
-            if (!hasLoadedOnce()) setHasLoadedOnce(true)
-            // The in-memory entry may have been seeded from a stale closed
-            // month (older accounting model). Don't block paint, but make sure
-            // a recompute is queued so the split self-heals.
-            if (cachedPeriodIsAccountingStale(startMs, gran)) {
-              refreshInBackground(startMs, endMs, gran)
-            }
-            scheduleOverflowCheck()
-            return
-          }
-        }
-
-        if (!forceRefresh && gran === "month") {
-          const fileCached = getMonthCache(startMs)
-          if (fileCached) {
-            const isCurrent = isCurrentMonth(startMs)
-            const isStale = isCurrent && (Date.now() - fileCached.lastUpdated) >= CACHE_TTL_MS
-            const isAccountingOutdated = isAccountingStale(fileCached)
-            const data = usageDataFromPeriod(fileCached)
-            setViewState(data)
-            modelCache.set(cacheKey, data)
-
-            const currentTotal = usageDataBilledTokens(data)
-            computeAndSetDiff(startMs, currentTotal)
-
-            if (!hasLoadedOnce()) setHasLoadedOnce(true)
-            // Closed months keep their cached values until the background
-            // rescan lands; the paint above is already visible.
-            if (isStale || isAccountingOutdated) refreshInBackground(startMs, endMs, gran)
-            scheduleOverflowCheck()
-            return
-          }
-        } else if (!forceRefresh && (gran === "week" || gran === "day")) {
-          const monthStart = Date.UTC(new Date(startMs).getUTCFullYear(), new Date(startMs).getUTCMonth(), 1)
-          const monthCached = getMonthCache(monthStart)
-          const periodList = gran === "week" ? monthCached?.weeks : monthCached?.days
-          const period = periodList?.find(p => p.startMs === startMs)
-          if (period) {
-            const isCurrent = gran === "week" ? weekOffset() === 0 : dayOffset() === 0
-            const isStale = isCurrent && (Date.now() - period.lastUpdated) >= CACHE_TTL_MS
-            const isAccountingOutdated = periodIsAccountingStale(monthCached, period)
-            const data = usageDataFromPeriod(period)
-            setViewState(data)
-            modelCache.set(cacheKey, data)
-
-            const currentTotal = usageDataBilledTokens(data)
-            computeAndSetDiff(startMs, currentTotal)
-
-            const periodMs = gran === "week" ? 7 * MS_PER_DAY : MS_PER_DAY
-            const nextStart = startMs + periodMs
-            const nextKey = modelCacheKey(gran, nextStart)
-            if (!modelCache.has(nextKey)) {
-              let adjPeriod: CachePeriod | undefined
-              adjPeriod = periodList?.find(p => p.startMs === nextStart)
-              if (!adjPeriod) {
-                const adjMonthStart = Date.UTC(new Date(nextStart).getUTCFullYear(), new Date(nextStart).getUTCMonth(), 1)
-                const adjCached = getMonthCache(adjMonthStart)
-                const adjList2 = gran === "week" ? adjCached?.weeks : adjCached?.days
-                adjPeriod = adjList2?.find(p => p.startMs === nextStart)
-              }
-              if (adjPeriod) {
-                modelCache.set(nextKey, usageDataFromPeriod(adjPeriod))
-              }
-            }
-
-            if (!hasLoadedOnce()) setHasLoadedOnce(true)
-            if (isStale || isAccountingOutdated) refreshInBackground(startMs, endMs, gran)
-            scheduleOverflowCheck()
-            return
-          }
-        }
-
-        runQueryPipeline(startMs, endMs, gran)
-      }
-
-      function loadSessionData() {
-        if (!sessionView() || !db) return
-        const { startMs, endMs } = computeWindow()
-        const sortForSessions: "cost" | "tokens" = sortKey() === "tokens" ? "tokens" : "cost"
-        const r = queryTopSessions(db, startMs, endMs, sortForSessions)
-        if ("error" in r) return
-        setTopSessions(r.sessions)
-        setSelectedSessionIdx(0)
-      }
-
-      let cleanupKeyLayer: (() => void) | null = null
 
       const usageBindings: KeyBinding[] = [
         { key: "left",     cmd: "usage.navLeft",     desc: "Previous" },
@@ -629,26 +260,28 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
       const exportable: Exportable = {
         formats: EXPORT_FORMATS,
         build: (format) => {
-          const data = viewState()
-          if (typeof data !== "object" || data === null) return ""
+          const current = displayed()
+          if (!current) return ""
+          const { usage: data, stats, trends } = current.result
           const currentSort = sortKey()
-          const sortedModels = sortModels(data.models, currentSort)
-          const { startMs, endMs } = computeWindow()
+          const sortedModels = sortModels(data.models, currentSort, v2ModelTokenTotal).slice(0, MAX_MODELS)
+          const { startMs, endMs, gran, offset } = current.window
           const period: ExportPeriod = {
             start: new Date(startMs).toISOString().slice(0, 10),
             end: new Date(endMs - 1).toISOString().slice(0, 10),
-            granularity: granularity(),
+            granularity: gran,
           }
-          const state = resolveProjection(data.totalCost, granularity() === "month" && monthOffset() === 0, getDayOfMonth(), getDaysInMonth())
+          const state = resolveProjection(data.totalCost, gran === "month" && offset === 0, getDayOfMonth(), getDaysInMonth())
           const projection = state.kind === "projected" ? state.projection : null
           const exportData = buildExportData({
             usage: data,
+            v2TokenBasis: true,
             sortedModels,
             period,
             sortKey: currentSort,
             projection,
-            periodStats: periodStats(),
-            trends: computeTrends(),
+            periodStats: stats,
+            trends,
           })
           return buildExport(format, exportData)
         },
@@ -676,17 +309,17 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         }
         if (key === "g") {
           setShowTrends(v => !v)
+          if (showTrends()) void loadData()
+          else scheduleOverflowCheck()
           scroll.scrollToTop()
-          scheduleOverflowCheck()
           return true
         }
         if (key === "l") {
           const next = trendsMode() === "follow" ? "lock" : "follow"
           if (next === "lock") setTrendsLockAnchor(Date.now())
           setTrendsMode(next)
-          // Force the trends memo to reload immediately (follow snaps to now,
-          // lock snaps to the selected period) instead of waiting for a tick.
           setTrendsClock(Date.now())
+          if (showTrends()) void loadData()
           return true
         }
         if (key === "h") {
@@ -712,8 +345,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
             if (dayOffset() <= minDayOffset()) return true
             setDayOffset(p => p - 1)
           }
-          scroll.scrollToTop()
-          loadData()
+          void loadData()
           return true
         }
         if (key === "right") {
@@ -727,23 +359,12 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
             if (dayOffset() >= 0) return true
             setDayOffset(p => p + 1)
           }
-          scroll.scrollToTop()
-          loadData()
+          void loadData()
           return true
         }
         if (key === "r") {
-          const { startMs } = computeWindow()
-          const gran = granularity()
-          const isCurrent = gran === "month"
-            ? isCurrentMonth(startMs)
-            : gran === "week"
-              ? weekOffset() === 0
-              : dayOffset() === 0
-          if (isCurrent) {
-            modelCache.delete(modelCacheKey(gran, startMs))
-            statsCache.delete(modelCacheKey(gran, startMs))
-            loadData(true)
-          }
+          ledger.rescan(true)
+          void loadData()
           return true
         }
         if (key === "t") {
@@ -757,8 +378,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
             if (dayOffset() === 0) return true
             setDayOffset(0)
           }
-          scroll.scrollToTop()
-          loadData()
+          void loadData()
           return true
         }
         if (key === "m") {
@@ -796,31 +416,30 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
               setMonthOffset(newMonthOffset > 0 ? Math.min(newMonthOffset, 0) : Math.max(newMonthOffset, minMonthOffset()))
             }
           }
-          scroll.scrollToTop()
-          loadData()
+          void loadData()
           return true
         }
         if (key === "o") {
           if (sessionView()) {
             setSortKey(k => toggleSessionSort(k === "tokens" ? "tokens" : "cost"))
-            loadSessionData()
+            void loadData()
           } else {
             setSortKey(k => k === "tokens" ? "cost" : k === "cost" ? "price" : "tokens")
+            scheduleOverflowCheck()
           }
-          scheduleOverflowCheck()
           return true
         }
         if (key === "s") {
           setSessionView(v => !v)
           scroll.scrollToTop()
-          loadSessionData()
-          scheduleOverflowCheck()
+          if (sessionView()) void loadData()
+          else scheduleOverflowCheck()
           return true
         }
         if (key === "enter" && sessionView()) {
           const list = topSessions()
           const s = list[selectedSessionIdx()]
-          if (s) openAnalyze(context, host, s.id)
+          if (s) openAnalyze(host, s.id, ledger)
           return true
         }
         if (key === "up" && sessionView()) {
@@ -850,11 +469,66 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         return false
       }
 
+      // The host owns the v2 key layer under the current Solid root. Keep that
+      // root for the whole dialog, not just for a single render callback.
+      const dialogOwner = createOwnedInstance(() => {
+        scheduleTrendsTick()
+        const releaseKeys = registerDialogKeyLayer(host, {
+          priority: 1,
+          bindings: usageBindings,
+          commands: [
+            { name: "usage.navLeft",     title: "Previous",       run: async () => { handleKey("left") } },
+            { name: "usage.navRight",    title: "Next",           run: async () => { handleKey("right") } },
+            { name: "usage.reload",      title: "Reload Usage",   run: async () => { handleKey("r") } },
+            { name: "usage.today",       title: "Today",          run: async () => { handleKey("t") } },
+            { name: "usage.toggleMode",  title: "Toggle Mode",    run: async () => { handleKey("m") } },
+            { name: "usage.toggleSort",  title: "Toggle Sort",    run: async () => { handleKey("o") } },
+            { name: "usage.trends",      title: "Toggle Trends",    run: async () => { handleKey("g") } },
+            { name: "usage.toggleTrendsLock", title: "Toggle Trends Lock", run: async () => { handleKey("l") } },
+            { name: "usage.toggleSessionView", title: "Toggle Session View", run: async () => { handleKey("s") } },
+            { name: "usage.openSession", title: "Open Session", run: async () => { handleKey("enter") } },
+            { name: "usage.export",      title: "Export",         run: async () => { handleKey("e") } },
+            { name: "usage.help",        title: "Toggle Help",    run: async () => { handleKey("h") } },
+            { name: "usage.escape",      title: "Close",          run: async () => { handleKey("escape") } },
+            { name: "usage.scrollUp",    title: "Scroll Up",      run: async () => { handleKey("up") } },
+            { name: "usage.scrollDown",  title: "Scroll Down",    run: async () => { handleKey("down") } },
+            { name: "usage.pageUp",   title: "Page Up",   run: async () => { handleKey("pageup") } },
+            { name: "usage.pageDown", title: "Page Down", run: async () => { handleKey("pagedown") } },
+          ],
+        })
+        unsubscribeLedger = ledger.subscribe(scheduleLedgerRefresh)
+        const firstLoad = setTimeout(() => {
+          if (cleanedUp) return
+          ledger.rescan()
+          void loadData()
+        }, 0)
+        onCleanup(() => {
+          clearTimeout(firstLoad)
+          releaseKeys()
+        })
+      })
+
+      const initialWindow = requestedWindow()
+      const initialRequest = historyRequest(initialWindow)
+      const cached = ledger.cachedHistory(initialRequest, true)
+      if (cached) commitView(initialWindow, initialRequest, cached)
+
+      function usageStatus() {
+        if (displayed()) {
+          if (phase() === "error") return "Update unavailable · showing previous data"
+          if (phase() !== "ready") {
+            const gran = granularity()
+            if (gran !== visibleWindow().gran) return `Updating ${gran === "month" ? "monthly" : gran === "week" ? "weekly" : "daily"} usage…`
+            if (showLoading()) return "Updating usage…"
+          }
+        }
+        return scroll.hasOverflow() && scroll.isScrolled() ? "▲ more above" : " "
+      }
+
       host.dialog.show(() => {
-        // Materialize the export controller here, inside this render, so its
-        // createRoot inherits the dialog's Keymap.Provider context; subsequent
-        // re-runs reuse the same instance.
+        // Lazily create both roots beneath the host's dialog Keymap.Provider.
         exporter = exporterOwner.get()
+        dialogOwner.get()
         // Desired large/40 — falls back to fit the terminal (never cut off).
         const dialogSizing = useDialogSizing(host, { size: "large", maxHeight: 40 })
         const geom = host.renderer.read()
@@ -870,119 +544,43 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
           log("[mu:usage] sizing", fit.size, fit.maxHeight)
         })
 
-        const { label } = computeWindow()
-        const gran = granularity()
-        const offset = gran === "month" ? monthOffset() : gran === "week" ? weekOffset() : dayOffset()
-        const minOffset = gran === "month" ? minMonthOffset() : gran === "week" ? minWeekOffset() : minDayOffset()
-
-        let arrows: string
-        if (minOffset === 0) {
-          arrows = ""
-        } else if (offset >= 0) {
-          arrows = " \u2190"
-        } else if (offset <= minOffset) {
-          arrows = " \u2192"
-        } else {
-          arrows = " \u2190 \u2192"
+        function periodLabel() {
+          const { label, gran, offset } = visibleWindow()
+          const min = gran === "month" ? minMonthOffset() : gran === "week" ? minWeekOffset() : minDayOffset()
+          const arrows = min === 0 ? "" : offset >= 0 ? " ←" : offset <= min ? " →" : " ← →"
+          return `${gran === "week" ? "— " : ""}${label}${arrows}`
         }
-
-        onMount(() => {
-          // Register the live-clock tick first so it never displaces the
-          // delayed data load below as the last scheduled timer.
-          scheduleTrendsTick()
-          cleanupKeyLayer = registerDialogKeyLayer(host, {
-            priority: 1,
-            bindings: usageBindings,
-            commands: [
-              { name: "usage.navLeft",     title: "Previous",       run: async () => { handleKey("left") } },
-              { name: "usage.navRight",    title: "Next",           run: async () => { handleKey("right") } },
-              { name: "usage.reload",      title: "Reload Usage",   run: async () => { handleKey("r") } },
-              { name: "usage.today",       title: "Today",          run: async () => { handleKey("t") } },
-              { name: "usage.toggleMode",  title: "Toggle Mode",    run: async () => { handleKey("m") } },
-              { name: "usage.toggleSort",  title: "Toggle Sort",    run: async () => { handleKey("o") } },
-              { name: "usage.trends",      title: "Toggle Trends",    run: async () => { handleKey("g") } },
-              { name: "usage.toggleTrendsLock", title: "Toggle Trends Lock", run: async () => { handleKey("l") } },
-              { name: "usage.toggleSessionView", title: "Toggle Session View", run: async () => { handleKey("s") } },
-              { name: "usage.openSession", title: "Open Session", run: async () => { handleKey("enter") } },
-              { name: "usage.export",      title: "Export",         run: async () => { handleKey("e") } },
-              { name: "usage.help",        title: "Toggle Help",    run: async () => { handleKey("h") } },
-              { name: "usage.escape",      title: "Close",          run: async () => { handleKey("escape") } },
-              { name: "usage.scrollUp",    title: "Scroll Up",      run: async () => { handleKey("up") } },
-              { name: "usage.scrollDown",  title: "Scroll Down",    run: async () => { handleKey("down") } },
-              { name: "usage.pageUp",   title: "Page Up",   run: async () => { handleKey("pageup") } },
-              { name: "usage.pageDown", title: "Page Down", run: async () => { handleKey("pagedown") } },
-            ],
-          })
-          // Paint-first: the dialog is already rendered with `Loading usage
-          // data…`. Everything below (open + validate SQLite, lazy disk cache,
-          // first query) runs on the next tick.
-          setTimeout(() => {
-            if (cleanedUp) return
-            // Read-only fallback: never create an index or otherwise mutate /
-            // lock OpenCode's database. The v2 path only reads.
-            if (!ensureDb()) {
-              setErrorMsg(dbOpenError ?? "Could not open database.")
-              setViewState("error")
-              setHasLoadedOnce(true)
-              return
-            }
-            if (!db) return
-            loadData()
-            // Reuse the cached earliest timestamp when present: the query scans
-            // the assistant rows, so re-running it on every dialog open is pure
-            // waste. Only a cold cache triggers a DB read. The cache is lazy,
-            // so this read (and the potential DB lookup) is post-paint.
-            const cachedEarliest = getCachedEarliestTs()
-            const earliestMs = cachedEarliest ?? getEarliestUsageDate(db)
-            if (cachedEarliest == null && earliestMs != null) setCachedEarliestTs(earliestMs)
-            if (earliestMs != null) {
-              const off = computeMinOffsets(earliestMs, new Date())
-              setMinMonthOffset(off.minMonthOffset)
-              setMinWeekOffset(off.minWeekOffset)
-              setMinDayOffset(off.minDayOffset)
-            }
-            backfillStaleMonths()
-          }, 0)
-        })
-        onCleanup(() => {
-          if (cleanupKeyLayer) {
-            try { cleanupKeyLayer() } catch { /* ignore */ }
-            cleanupKeyLayer = null
-          }
-        })
 
         return (
           <>
           <box paddingLeft={2} paddingRight={2} paddingBottom={1} flexDirection="column" gap={1}>
             <box flexDirection="row" justifyContent="space-between">
               <box flexDirection="row" gap={1}>
-                <text fg={fg}><b>Usage{gran === "week" ? " / weekly" : gran === "day" ? " / daily" : ""}</b></text>
-                <text fg={muted}>{gran === "week" ? `\u2014 ${label}` : label}{arrows}</text>
+                <text fg={fg}><b>Usage{visibleWindow().gran === "week" ? " / weekly" : visibleWindow().gran === "day" ? " / daily" : ""}</b></text>
+                <text fg={muted}>{periodLabel()}</text>
                 {periodStats() && (
                   <text fg={muted}>{`\u00b7 ${periodStats()!.sessions} sessions \u00b7 ${periodStats()!.messages} messages`}</text>
                 )}
               </box>
               <text fg={muted}>esc</text>
             </box>
-            <text fg={muted}>{scroll.hasOverflow() && scroll.isScrolled() ? "\u25b2 more above" : " "}</text>
+            <text fg={muted}>{usageStatus()}</text>
             <scrollbox ref={(el) => scroll.scrollRef = el} maxHeight={dialogSizing().maxHeight} scrollbarOptions={{ visible: false }}>
-              {viewState() === "loading" ? (
-                <text fg={muted}>Loading usage data{"\u2026"}</text>
-              ) : viewState() === "error" ? (
-                <box flexDirection="column" gap={1}>
+              {!displayed() ? (
+                phase() === "error" ? <box flexDirection="column" gap={1}>
                   <text fg={red}><b>Error Fetching Usage</b></text>
-                  <text fg={muted}>{errorMsg()}</text>
-                </box>
+                  <text fg={muted}>The usage ledger is unavailable. Try reloading the configuration.</text>
+                </box> : <text fg={muted}>{showLoading() ? `${phase() === "indexing" ? "Indexing usage history" : "Loading usage data"}…` : " "}</text>
               ) : sessionView() ? (
                 (() => {
                   const list = topSessions()
-                  const sortForSessions = sortKey() === "tokens" ? "tokens" : "cost"
+                  const sortForSessions = displayed()!.sessionSort
                   if (list.length === 0) {
-                    return <text fg={muted}>{"\u2014"} No root sessions for {label}</text>
+                    return <text fg={muted}>{"\u2014"} No root sessions for {visibleWindow().label}</text>
                   }
                   return (
                     <box paddingBottom={0} flexDirection="column" gap={0}>
-                      <text fg={fg}><b>Top Sessions</b> (top {list.length} · sorted by {sortForSessions})</text>
+                      <text fg={fg}><b>Top Sessions</b> (period usage · top {list.length} · sorted by {sortForSessions})</text>
                       {list.map((s, i) => {
                         const selected = i === selectedSessionIdx()
                         const title = s.title || "(untitled)"
@@ -1000,50 +598,30 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                 })()
               ) : (
                 (() => {
-                  const data = viewState() as UsageData
+                  const current = displayed()!
+                  const { gran, label, offset } = current.window
+                  const data = current.result.usage
                   const { models, totalInput, totalOutput, totalCacheRead, totalCacheWrite, totalReasoning, totalCost } = data
-                  const sortedModels = sortModels(models, sortKey())
-                  // Primary "Total" is BILLED tokens only: billed input + output,
-                  // matching the sidebar's ↑ + ↓ lines. Folding cache reads in
-                  // inflated it by orders of magnitude (~310M cached read vs
-                  // ~11M billed here), so cache read/write and reasoning get
-                  // their own lines below.
-                  const billedTokens = usageDataBilledTokens(data)
-                  // Raw (cache-inclusive) total is kept for the token-share
-                  // denominator: per-model rows report raw token counts, so
-                  // their share % must use the same base. This is NOT shown as
-                  // the header Total.
-                  const totalTokens = usageDataTotalTokens(data)
+                  const sortedModels = sortModels(models, sortKey(), v2ModelTokenTotal).slice(0, MAX_MODELS)
+                  const totalTokens = v2ModelTokenTotal(data)
                   const moneySort = sortKey() === "cost" || sortKey() === "price"
                   const shareTotal = moneySort ? totalCost : totalTokens
                   const hasCost = totalCost > 0
-                  const emptyResult = models.length === 0 && totalTokens === 0
-                  const trends = showTrends()
+                  const emptyResult = models.length === 0 && totalTokens === 0 && (totalCacheRead ?? 0) === 0 && !hasCost
+                  const trends = showTrends() ? current.result.trends : null
 
                   const summary = (
                     <>
-                      {/* User-priority order: BILLED Total first with the
-                          period delta on its right side, then the breakdown
-                          (billed input, billed output, reasoning, cache
-                          block), the cache-inclusive reconciliation, and the
-                          projection last. Token Total is billed; the $
-                          figure stays the provider-reported cost, which
-                          includes cache-price weighting. The two intentionally
-                          use different bases. */}
-                      <text fg={fg}>Total: {fmt(billedTokens)} tokens{hasCost ? ` (${fmtCost(totalCost)})` : ""}{(() => {
-                        const d = diffInfo()
+                      <text fg={fg}>Total: {fmt(totalTokens)} tokens{hasCost ? ` (${fmtCost(totalCost)})` : ""}{(() => {
+                        const d = formatPercentDiff(totalTokens, current.result.previousTokens)
                         if (d.text === "\u2014") return ""
                         return `  ${d.arrow} ${d.text}`
                       })()}</text>
-                      <text fg={muted}>  {"\u2191"} Billed input:  {fmt(totalInput)} tokens</text>
-                      <text fg={muted}>  {"\u2193"} Billed output: {fmt(totalOutput)} tokens</text>
+                      <text fg={muted}>  {"\u2191"} Non-cached input:  {fmt(totalInput)} tokens</text>
+                      <text fg={muted}>  {"\u2193"} Visible output: {fmt(totalOutput)} tokens</text>
                       <text fg={muted}>  {"\u2726"} Reasoning:     {fmt(totalReasoning ?? 0)} tokens</text>
                       <text fg={muted}>  {"\u25ce"} Cached read:   {fmt(totalCacheRead ?? 0)} tokens</text>
                       <text fg={muted}>  {"\u270e"} Cache write:   {fmt(totalCacheWrite ?? 0)} tokens</text>
-                      {/* Secondary reconciliation line: per-model rows report
-                          raw (cache-inclusive) counts, so this is the total
-                          they sum to. The primary Total above stays billed. */}
-                      <text fg={muted}>  {"\u03a3"} Total incl. cache: {fmt(totalTokens)} tokens</text>
                       {totalTokens > 0 && !hasCost && (
                         // OpenCode v2 stores the endpoint-reported cost and
                         // treats a reported zero as authoritative, so
@@ -1053,7 +631,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                         <text fg={muted}>  provider reported no cost {"\u2014"} token counts are reliable</text>
                       )}
                       {(() => {
-                        const state = resolveProjection(totalCost, granularity() === "month" && monthOffset() === 0, getDayOfMonth(), getDaysInMonth())
+                        const state = resolveProjection(totalCost, gran === "month" && offset === 0, getDayOfMonth(), getDaysInMonth())
                         switch (state.kind) {
                           case "calculating":
                             return <text fg={muted}>  calculating projection... {state.daysLeft} {state.daysLeft === 1 ? "day" : "days"} to show</text>
@@ -1067,7 +645,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                   )
 
                   if (trends) {
-                    const series = trendSeries()!
+                    const series = trends
                     const max = Math.max(...series.values)
                     const labelPad = Math.max(0, ...series.labels.map(l => l.length))
                     const windowDesc = `last ${series.values.length} ${gran === "month" ? "months" : gran === "week" ? "weeks" : "days"}`
@@ -1077,7 +655,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                         <text> </text>
                         <box flexDirection="row" gap={1}>
                           <text fg={fg}><b>Trends</b></text>
-                          <text fg={muted}>· {windowDesc} · {trendsMode() === "follow" ? "Live" : "Pinned to viewed period"}</text>
+                          <text fg={muted}>· {windowDesc} · {current.trendsMode === "follow" ? "Live" : "Pinned to viewed period"}</text>
                         </box>
                         <text> </text>
                         {series.values.map((v, i) => {
@@ -1102,16 +680,16 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                     <box paddingBottom={1}>
                       {summary}
                       <text> </text>
-                      <text fg={fg}><b>Per Model</b> (top {models.length} · sorted by {sortKey()})</text>
+                      <text fg={fg}><b>Per Model</b> (top {sortedModels.length} · sorted by {sortKey()})</text>
                       <text> </text>
                       {sortedModels.map((m, i) => {
-                        const modelTokens = modelTokenTotal(m)
+                        const modelTokens = v2ModelTokenTotal(m)
                         const shareValue = moneySort ? m.totalCost : modelTokens
                         const pct = shareTotal > 0 ? (shareValue / shareTotal) * 100 : 0
                         const displayName = `${m.providerID}/${m.modelID}`
                         const modelHasCost = m.totalCost > 0
-                        const cpm = costPerMillion(m)
-                        const eff = cpm === null ? "" : (m.totalCost === 0 ? " \u00b7 free" : ` \u00b7 ${fmtCostPerMillion(cpm)}`)
+                        const cpm = costPerMillion(m, v2ModelTokenTotal)
+                        const eff = cpm === null ? "" : (m.totalCost === 0 ? " \u00b7 reported $0" : ` \u00b7 ${fmtCostPerMillion(cpm)}`)
                         const breakdown = [
                           `↑ ${fmt(m.totalInput ?? 0)}`,
                           `◎ ${fmt(m.totalCacheRead ?? 0)}`,
@@ -1139,7 +717,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
               )}
             </scrollbox>
             <text fg={muted}>{scroll.hasOverflow() && !scroll.isAtBottom() ? "\u25bc more below" : " "}</text>
-            {hasLoadedOnce() && (
+            {displayed() && (
               <box flexDirection="row" gap={1}>
                 {sessionView() ? (
                   <>
@@ -1152,7 +730,7 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
                 ) : (
                   <>
                     <text fg={muted}>← →</text>
-                    <text fg={muted}>{gran}</text>
+                    <text fg={muted}>{visibleWindow().gran}</text>
                     <text fg={muted}>·</text>
                     <text fg={muted}>↑↓</text>
                     <text fg={muted}>scroll</text>
@@ -1178,22 +756,11 @@ export function registerUsageCommand(context: Plugin.Context, host: WlibHost) {
         // escape, replacement (e.g. opening /analyze), and clear/close.
         exporterOwner.dispose()
         cleanedUp = true
-        if (backfillTimer) {
-          clearTimeout(backfillTimer)
-          backfillTimer = null
-        }
-        backfillQueue.length = 0
-        backfillQueued.clear()
-        refreshing.clear()
-        if (cleanupKeyLayer) {
-          try { cleanupKeyLayer() } catch { /* ignore */ }
-          cleanupKeyLayer = null
-        }
-        flushDiskSave()
-        if (db) {
-          try { db.close() } catch { /* ignore */ }
-          db = null
-        }
+        unsubscribeLedger?.()
+        clearTimeout(trendsTimer)
+        clearTimeout(refreshTimer)
+        clearTimeout(loadingTimer)
+        try { dialogOwner.dispose() } catch { /* Already closed. */ }
       })
     },
   })

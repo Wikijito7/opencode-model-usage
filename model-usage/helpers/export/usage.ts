@@ -11,16 +11,19 @@
 import { EXPORT_FORMATS } from "../../wlib/src/core/export"
 import type { ExportFormat } from "../../wlib/src/core/export"
 import type { UsageData, ModelUsage } from "../../types"
+import type { PeriodStats } from "../../db"
+import type { Granularity, TrendSeries } from "../../usage-domain"
 import type { ModelSortKey } from "../models"
 import { costPerMillion, modelTokenTotal } from "../models"
+import { v2ModelTokenTotal } from "../usage-accounting"
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 /** Time bucket for a usage export. */
-export type ExportGranularity = "month" | "week" | "day"
+export type ExportGranularity = Granularity
 
 /** The mode used to sort the usage rows: token, cost, or price. */
-export type SortMode = "tokens" | "cost" | "price"
+export type SortMode = ModelSortKey
 
 /** Inclusive date range (`YYYY-MM-DD`) covered by an export. */
 export interface ExportPeriod {
@@ -43,7 +46,7 @@ export interface ExportRow {
   cacheRead: number
   cacheWrite: number
   reasoning: number
-  /** Raw total: input + output + cache read + cache write. */
+  /** Total in the selected v1 or v2 token basis. */
   totalTokens: number
   sharePct: number
   cost: number
@@ -57,25 +60,9 @@ export interface ExportProjection {
   totalDays: number
 }
 
-/** Session and message counts for the covered period. */
-export interface ExportPeriodStats {
-  sessions: number
-  messages: number
-}
-
-/**
- * Usage trend series over the period. `values` and `labels` are parallel
- * arrays, both NEWEST first. `peakWeekday` is the weekday with the max token
- * total, or `null` when no peak can be determined.
- */
-export interface ExportTrends {
-  values: number[] // token totals per bucket, NEWEST first
-  labels: string[] // parallel per-bucket labels, NEWEST first
-  peakWeekday: string | null // weekday with the max token total, or null
-}
-
 /** A complete usage summary ready to be serialized to any export format. */
 export interface ExportData {
+  v2TokenBasis?: boolean
   period: ExportPeriod
   rows: ExportRow[]
   sortMode: SortMode
@@ -87,8 +74,8 @@ export interface ExportData {
   totalTokens: number
   totalCost: number
   projection: ExportProjection | null
-  periodStats: ExportPeriodStats | null
-  trends: ExportTrends | null
+  periodStats: PeriodStats | null
+  trends: TrendSeries | null
 }
 
 // ─── Formatting helpers ───────────────────────────────────────────────────────
@@ -115,9 +102,9 @@ function round2(n: number): number {
  * Format a `costPerMillion` value: `null` → empty string, `0` → `free`,
  * otherwise a `$`-prefixed two-decimal `.../1M` string.
  */
-function formatCostPerMillion(cpm: number | null): string {
+function formatCostPerMillion(cpm: number | null, v2TokenBasis?: boolean): string {
   if (cpm === null) return ""
-  if (cpm === 0) return "free"
+  if (cpm === 0) return v2TokenBasis ? "reported $0" : "free"
   return `$${round2(cpm).toFixed(2)}/1M`
 }
 
@@ -126,7 +113,7 @@ function formatCostPerMillion(cpm: number | null): string {
  * `null` → empty string, otherwise a ` · {sessions} sessions · {messages}
  * messages` suffix with the counts thousands-grouped.
  */
-function formatStatsSuffix(stats: ExportPeriodStats | null): string {
+function formatStatsSuffix(stats: PeriodStats | null): string {
   if (!stats) return ""
   return ` · ${formatThousands(stats.sessions)} sessions · ${formatThousands(stats.messages)} messages`
 }
@@ -185,7 +172,7 @@ export function buildMarkdown(data: ExportData): string {
         `${formatThousands(row.input)} | ${formatThousands(row.cacheRead)} | ` +
         `${formatThousands(row.cacheWrite)} | ${formatThousands(row.reasoning)} | ` +
         `${formatThousands(row.output)} | ${formatThousands(row.totalTokens)} | ${round2(row.sharePct)}% | ` +
-        `$${round2(row.cost).toFixed(2)} | ${formatCostPerMillion(row.costPerMillion)} |`
+        `$${round2(row.cost).toFixed(2)} | ${formatCostPerMillion(row.costPerMillion, data.v2TokenBasis)} |`
     )
   }
   lines.push(
@@ -372,7 +359,7 @@ export function buildText(data: ExportData): string {
       row.costPerMillion === null
         ? ""
         : row.costPerMillion === 0
-          ? " · free"
+          ? (data.v2TokenBasis ? " · reported $0" : " · free")
           : ` · $${round2(row.costPerMillion).toFixed(2)}/1M`
     lines.push(
       `${row.provider}/${row.model} — ${formatThousands(row.totalTokens)} tokens · ` +
@@ -432,13 +419,14 @@ export function buildExport(format: ExportFormat, data: ExportData): string {
  * consistent with what the dialog displays.
  */
 export interface BuildExportDataOptions {
+  v2TokenBasis?: boolean
   usage: UsageData
   sortedModels: ModelUsage[]
   period: ExportPeriod
   sortKey: ModelSortKey
   projection: ExportProjection | null
-  periodStats: ExportPeriodStats | null
-  trends: ExportTrends | null
+  periodStats: PeriodStats | null
+  trends: TrendSeries | null
 }
 
 export function buildExportData(options: BuildExportDataOptions): ExportData {
@@ -446,11 +434,8 @@ export function buildExportData(options: BuildExportDataOptions): ExportData {
   const moneySort = sortKey === "cost" || sortKey === "price"
 
   // grandTotal == the dialog's raw token total (input + output + cache).
-  const grandTotal =
-    (usage.totalInput ?? 0) +
-    (usage.totalOutput ?? 0) +
-    (usage.totalCacheRead ?? 0) +
-    (usage.totalCacheWrite ?? 0)
+  const countTokens = options.v2TokenBasis ? v2ModelTokenTotal : modelTokenTotal
+  const grandTotal = countTokens(usage)
 
   // shareTotal comes from the UsageData totals (the DB ground truth), NOT the
   // sum of the model rows. If rows are truncated/partial, per-row percentages
@@ -458,7 +443,7 @@ export function buildExportData(options: BuildExportDataOptions): ExportData {
   const shareTotal = moneySort ? usage.totalCost : grandTotal
 
   const rows: ExportRow[] = sortedModels.map((m) => {
-    const totalTokens = modelTokenTotal(m)
+    const totalTokens = countTokens(m)
     const shareValue = moneySort ? m.totalCost : totalTokens
     return {
       provider: m.providerID,
@@ -471,12 +456,13 @@ export function buildExportData(options: BuildExportDataOptions): ExportData {
       totalTokens,
       sharePct: shareTotal > 0 ? (shareValue / shareTotal) * 100 : 0,
       cost: m.totalCost,
-      costPerMillion: costPerMillion(m),
+      costPerMillion: costPerMillion(m, countTokens),
     }
   })
 
   return {
     period,
+    ...(options.v2TokenBasis ? { v2TokenBasis: true } : {}),
     rows,
     totalInput: usage.totalInput ?? 0,
     totalOutput: usage.totalOutput ?? 0,

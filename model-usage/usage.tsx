@@ -10,7 +10,7 @@
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { WlibHost } from "./wlib/src/host/types"
 import { existsSync } from "node:fs"
-import { homedir } from "node:os"
+import { resolveHostDatabasePath } from "./helpers/paths"
 import { Database } from "bun:sqlite"
 
 import { onMount, onCleanup, createSignal, createEffect, createMemo } from "solid-js"
@@ -48,12 +48,12 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
         namespace: "palette",
         slashName: "usage",
         async run() {
-          const dbPath = `${homedir()}/.local/share/opencode/opencode.db`
+          const dbPath = resolveHostDatabasePath()
           const now = new Date()
 
           const { fg, muted, red, panel, primary } = resolveThemeColors(api.theme.current)
 
-          if (!existsSync(dbPath)) {
+          if (dbPath === ":memory:" || !existsSync(dbPath)) {
             api.ui.dialog.replace(() => {
               onMount(() => { api.ui.dialog.setSize("medium") })
               return (
@@ -437,7 +437,7 @@ export function registerUsageCommand(api: TuiPluginApi, host: WlibHost) {
                     const adjList2 = gran === "week" ? adjCached?.weeks : adjCached?.days
                     adjPeriod = adjList2?.find(p => p.startMs === nextStart)
                   }
-                  if (adjPeriod) {
+                  if (adjPeriod?.models) {
                     modelCache.set(nextKey, {
                       models: adjPeriod.models,
                       totalInput: adjPeriod.inputTokens,

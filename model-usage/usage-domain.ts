@@ -3,6 +3,7 @@ import type { UsageData, ModelUsage } from "./types"
 import { MAX_MODELS, type DailyTotal, type RawUsageRow } from "./db"
 import { type CachePeriod, MS_PER_DAY, getPrevMonthStartMs } from "./cache"
 import { modelTokenTotal } from "./helpers/models"
+import { summarizeV2Usage } from "./helpers/usage-accounting"
 
 // ─── Cache accounting model ─────────────────────────────────────────────────
 
@@ -56,32 +57,21 @@ export function findAccountingStaleMonths(months: Record<string, CachePeriod>): 
 }
 
 /**
- * Billed token total: non-cached (billed) input + output.
- *
- * This is the primary "Total" the usage dialog renders, matching the sidebar's
- * `↑` (billed input) + `↓` (output) lines. Cache reads bill at a different rate
- * and their sum dwarfs the billed input (hundreds of millions vs a few
- * million), so they are shown on their own line instead of being folded in.
- * Reasoning is reported separately too: on most providers it is a subset of
- * output, so adding it would double count.
+ * Legacy v1 headline. v2 uses the measured basis in `helpers/usage-accounting`.
  */
 export function usageDataBilledTokens(usage: Pick<UsageData, "totalInput" | "totalOutput">): number {
   return (usage.totalInput ?? 0) + (usage.totalOutput ?? 0)
 }
 
 /**
- * Billed token total for a cached period: input + output. See
- * {@link usageDataBilledTokens} for why cache and reasoning stay separate.
+ * Legacy v1 headline for a cached period.
  */
 export function periodBilledTokens(period: Pick<CachePeriod, "inputTokens" | "outputTokens">): number {
   return (period.inputTokens ?? 0) + (period.outputTokens ?? 0)
 }
 
 /**
- * Raw (cache-inclusive) token total: input + output + cache read + write.
- *
- * Kept for token-share denominators, exports and other raw-volume views. NOT
- * the dialog's primary "Total" — use {@link usageDataBilledTokens} for that.
+ * Legacy v1 model-share and export basis, including cache reads and writes.
  */
 export function usageDataTotalTokens(usage: Pick<UsageData, "totalInput" | "totalOutput" | "totalCacheRead" | "totalCacheWrite">): number {
   return (usage.totalInput ?? 0) + (usage.totalOutput ?? 0) + (usage.totalCacheRead ?? 0) + (usage.totalCacheWrite ?? 0)
@@ -90,6 +80,11 @@ export function usageDataTotalTokens(usage: Pick<UsageData, "totalInput" | "tota
 /** Raw (cache-inclusive) token total for a cached period. See {@link usageDataTotalTokens}. */
 export function periodTotalTokens(period: Pick<CachePeriod, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">): number {
   return (period.inputTokens ?? 0) + (period.outputTokens ?? 0) + (period.cacheReadTokens ?? 0) + (period.cacheWriteTokens ?? 0)
+}
+
+export function v2PeriodTokenTotal(period: CachePeriod): number {
+  return summarizeV2Usage({ input: period.inputTokens, output: period.outputTokens,
+    cacheWrite: period.cacheWriteTokens, reasoning: period.reasoningTokens }).total
 }
 
 // ─── Types ─────────────────────────────────────────────────────────────────
@@ -129,7 +124,7 @@ export function prefetchTarget(
  * `totalCost` remains the provider-reported cost, which does include cache-price
  * weighting.
  */
-export function computeUsageDataFromRows(rows: RawUsageRow[]): UsageData {
+export function computeUsageDataFromRows(rows: RawUsageRow[], countTokens: (m: ModelUsage) => number = modelTokenTotal): UsageData {
   const modelMap = new Map<string, ModelUsage>()
 
   let totalInput = 0
@@ -181,7 +176,7 @@ export function computeUsageDataFromRows(rows: RawUsageRow[]): UsageData {
 
   // Sort/limit only the DISPLAY list; totals above already cover every model.
   const models = [...modelMap.values()]
-    .sort((a, b) => modelTokenTotal(b) - modelTokenTotal(a))
+    .sort((a, b) => countTokens(b) - countTokens(a))
     .slice(0, MAX_MODELS)
 
   return {
@@ -263,7 +258,7 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
     day.cacheWriteTokens = (day.cacheWriteTokens ?? 0) + (row.cache_write_tokens ?? 0)
     day.reasoningTokens = (day.reasoningTokens ?? 0) + (row.reasoning_tokens ?? 0)
     day.totalCost += row.cost ?? 0
-    day.messageCount += 1
+    day.messageCount = (day.messageCount ?? 0) + 1
 
     if (row.provider_id && row.model_id) {
       let dm = dayModels.get(dayMs)
@@ -439,7 +434,8 @@ export function buildHierarchy(rows: RawUsageRow[], rootSessionTimes: number[], 
 export function findPreviousPeriodTotal(
   startMs: number,
   gran: Granularity,
-  getCachedMonth: (ms: number) => CachePeriod | undefined
+  getCachedMonth: (ms: number) => CachePeriod | undefined,
+  countTokens: (period: CachePeriod) => number = periodBilledTokens,
 ): number | null {
   let previousTotal: number | null = null
 
@@ -447,7 +443,7 @@ export function findPreviousPeriodTotal(
     const prevStartMs = getPrevMonthStartMs(startMs)
     const prevCached = getCachedMonth(prevStartMs)
     if (prevCached) {
-      previousTotal = periodBilledTokens(prevCached)
+      previousTotal = countTokens(prevCached)
     }
   } else {
     const periodMs = gran === "week" ? 7 * MS_PER_DAY : MS_PER_DAY
@@ -459,7 +455,7 @@ export function findPreviousPeriodTotal(
     const currList = currCached?.[periodField]
     const prevPeriod = currList?.find((p: CachePeriod) => p.startMs === prevStartMs)
     if (prevPeriod) {
-      previousTotal = periodBilledTokens(prevPeriod)
+      previousTotal = countTokens(prevPeriod)
     }
 
     if (previousTotal === null) {
@@ -468,7 +464,7 @@ export function findPreviousPeriodTotal(
       const prevList = prevCached?.[periodField]
       const prevP = prevList?.find((p: CachePeriod) => p.startMs === prevStartMs)
       if (prevP) {
-        previousTotal = periodBilledTokens(prevP)
+        previousTotal = countTokens(prevP)
       }
     }
   }
@@ -551,6 +547,8 @@ export interface TrendSeriesOptions {
   periodEndMs?: number
   /** Inclusive start of the selected period (lower clamp for the anchor). */
   periodStartMs?: number
+  /** Match the v2 dialog headline instead of the legacy cache-inclusive trend. */
+  v2TokenBasis?: boolean
 }
 
 /**
@@ -635,20 +633,17 @@ export function computeTrendSeries(
     if (cached && cached.days) {
       for (const d of cached.days) {
         if (d.startMs >= startMs && d.startMs < endMs) {
-          dayMap.set(d.startMs, (dayMap.get(d.startMs) ?? 0) + periodTotalTokens(d))
+          dayMap.set(d.startMs, (dayMap.get(d.startMs) ?? 0) + (opts.v2TokenBasis ? v2PeriodTokenTotal(d) : periodTotalTokens(d)))
         }
       }
     } else {
       for (const r of fetchDaily(monthStartMs, monthEndMs)) {
         if (r.day_start >= startMs && r.day_start < endMs) {
-          dayMap.set(
-            r.day_start,
-            (dayMap.get(r.day_start) ?? 0) +
-              (r.input_tokens ?? 0) +
-              (r.output_tokens ?? 0) +
-              (r.cache_read_tokens ?? 0) +
-              (r.cache_write_tokens ?? 0),
-          )
+          const tokens = opts.v2TokenBasis
+            ? summarizeV2Usage({ input: r.input_tokens, output: r.output_tokens,
+                cacheWrite: r.cache_write_tokens, reasoning: r.reasoning_tokens }).total
+            : (r.input_tokens ?? 0) + (r.output_tokens ?? 0) + (r.cache_read_tokens ?? 0) + (r.cache_write_tokens ?? 0)
+          dayMap.set(r.day_start, (dayMap.get(r.day_start) ?? 0) + tokens)
         }
       }
     }

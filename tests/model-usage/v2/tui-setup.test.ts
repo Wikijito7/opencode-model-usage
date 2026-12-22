@@ -4,11 +4,8 @@ import { join } from "node:path"
 /**
  * Runs the TUI setup-wiring suite in a fresh `bun` process.
  *
- * `bun test` keeps one module registry (and one `mock.module` registry) for the
- * whole run. Other suites already virtualize `v2/family-data.ts` with partial
- * factories, and a later `mock.module` for the same path does not replace the
- * first one — so importing `tui.tsx` in-process resolves whichever partial mock
- * happened to register first and fails on a missing export.
+ * `bun test` shares module mocks across files. The wiring test replaces the
+ * runtime host and both worker clients, so keep its mocks in a subprocess.
  *
  * The runner lives outside the `*.test.ts` glob, so the main run does not
  * collect it directly; this wrapper asserts the isolated run is green and

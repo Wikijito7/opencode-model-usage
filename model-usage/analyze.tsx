@@ -20,7 +20,7 @@ import { makeScrollState } from "./wlib/src/core/scroll"
 import { registerDialogKeyLayer, type KeyBinding } from "./wlib/src/core/keys"
 import { createLoadGuard } from "./wlib/src/core/reload"
 import type { SessionMessagesResponse } from "@opencode-ai/sdk/v2"
-import { loadSystemSnapshot, loadBaselineTokens, loadFinalSystemOverride, analyzeSessionMessages, type AnalysisData, type CategoryEntry, type Category, type FormattedHotspotResult } from "./analyze-domain"
+import { loadSessionSnapshots, loadFinalSystemOverride, analyzeSessionMessages, type AnalysisData, type CategoryEntry, type Category, type FormattedHotspotResult } from "./analyze-domain"
 import { useDialogSizing } from "./wlib/src/ui/dialog"
 import { resolveThemeColors } from "./wlib/src/core/theme"
 import { buildHelpRows } from "./wlib/src/core/help"
@@ -194,11 +194,10 @@ export function openAnalyze(api: TuiPluginApi, host: WlibHost, sessionID: string
         return
       }
 
-      const serverSnapshot = loadSystemSnapshot(sessionID)
-      const baselineTokens = loadBaselineTokens(sessionID)
+      const { system: serverSnapshot = null, tools: toolDefsSnapshot = null } = loadSessionSnapshots(sessionID)
       const finalSystemOverride = loadFinalSystemOverride(sessionID)
 
-      const data = analyzeSessionMessages(messages, sessionID, serverSnapshot, baselineTokens, finalSystemOverride)
+      const data = analyzeSessionMessages(messages, toolDefsSnapshot, serverSnapshot, null, finalSystemOverride)
 
       setRawSystemText(data.rawSystemText)
       setRawToolDefsText(data.rawToolDefsText)

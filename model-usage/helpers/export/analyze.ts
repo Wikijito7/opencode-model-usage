@@ -17,57 +17,30 @@ import { EXPORT_FORMATS, type ExportFormat } from "../../wlib/src/core/export"
 import type { AnalysisData, Category, CategoryEntry, FormattedHotspotResult } from "../../analyze-domain"
 import type { ModelStat } from "../models"
 import type { CompactionSummary } from "../compaction"
+import { summarizeV2ModelStat } from "../usage-accounting"
+import { computeModelsTabLayout } from "../model-tab"
 
 // ─── Types ───────────────────────────────────────────────────────────────────
-
-/** A single token-counted entry within a category (e.g. `User #1`). */
-export interface AnalyzeExportCategoryEntry {
-  label: string
-  tokens: number
-}
-
-/** A token category with its entries and the category total. */
-export interface AnalyzeExportCategory {
-  name: string
-  entries: AnalyzeExportCategoryEntry[]
-  totalTokens: number
-}
 
 /** Aggregated per-provider/model usage within the session. */
 export interface AnalyzeExportModelStat {
   providerID: string
   modelID: string
   msgCount: number
+  /** v2 includes cache writes; v1 retains the raw input counter. */
   inputTokens: number
+  /** v2 includes reasoning; v1 retains the raw output counter. */
   outputTokens: number
   cacheRead: number
   cacheWrite: number
   reasoningTokens?: number
   cost: number
   peakInputTokens: number
+  totalTokens?: number
 }
 
-/** Compaction summary (count / measured / reduction tokens). */
-export interface AnalyzeExportCompaction {
-  count: number
-  measured: number
-  reductionTokens: number
-}
-
-/** An unusually large message hotspot. */
-export interface AnalyzeExportHotspot {
-  category: string
-  label: string
-  tokens: number
-  ratio: number
-  formattedRatio: string
-}
-
-/** A top contributor entry (label + estimated tokens). */
-export interface AnalyzeExportTopContributor {
-  label: string
-  tokens: number
-}
+// Message previews and full hotspot text are not part of the export.
+type AnalyzeExportHotspot = Pick<FormattedHotspotResult, "category" | "label" | "tokens" | "ratio" | "formattedRatio">
 
 /**
  * The complete analyze summary ready to be serialized to any export format.
@@ -75,20 +48,32 @@ export interface AnalyzeExportTopContributor {
  */
 export interface AnalyzeExportData {
   sessionID: string
+  usageScope?: AnalyzeUsageScope
   messageCount: number
   estimatedTotal: number
   hasToolsSection: boolean
-  categories: AnalyzeExportCategory[]
-  topContributors: AnalyzeExportTopContributor[]
+  categories: Category[]
+  topContributors: CategoryEntry[]
   modelStats: AnalyzeExportModelStat[]
   switchesCount: number
-  compaction: AnalyzeExportCompaction | null
+  compaction: CompactionSummary | null
   sessionCost: number
   hotspotResults: AnalyzeExportHotspot[]
   toolDefsTokens: number
   syntheticTokens: number
   rawSystemText: string
   rawToolDefsText: string
+}
+
+type UsageScope = "conversation" | "current-session"
+export type AnalyzeUsageScope = { models: UsageScope; cost: UsageScope }
+
+export function analyzeModelsLabel(scope?: UsageScope): string {
+  return scope === "conversation" ? "Models in conversation (incl. subagents)" : scope === "current-session" ? "Models in current session" : "Models in Session"
+}
+
+export function analyzeCostLabel(scope?: UsageScope): string {
+  return scope === "conversation" ? "Conversation cost" : scope === "current-session" ? "Current-session cost" : "Session cost"
 }
 
 /**
@@ -200,9 +185,11 @@ export function buildMarkdown(data: AnalyzeExportData): string {
 
   // ── Model stats ───────────────────────────────────────────────────────────
   if (data.modelStats.length > 0) {
-    lines.push("## Models in Session")
+    lines.push(`## ${analyzeModelsLabel(data.usageScope?.models)}`)
     lines.push("")
-    lines.push("| Provider | Model | Messages | Input | Output | Cache read | Cache write | Reasoning | Peak input | Cost |")
+    const input = data.usageScope ? "Input (incl. cache writes)" : "Input"
+    const output = data.usageScope ? "Output (incl. reasoning)" : "Output"
+    lines.push(`| Provider | Model | Messages | ${input} | ${output} | Cache read | Cache write | Reasoning | ${data.usageScope ? "Total tokens" : "Peak input"} | Cost |`)
     lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for (const m of data.modelStats) {
       lines.push(
@@ -210,7 +197,7 @@ export function buildMarkdown(data: AnalyzeExportData): string {
           `${formatThousands(m.inputTokens)} | ${formatThousands(m.outputTokens)} | ` +
           `${formatThousands(m.cacheRead)} | ${formatThousands(m.cacheWrite)} | ` +
           `${formatThousands(m.reasoningTokens ?? 0)} | ` +
-          `${formatThousands(m.peakInputTokens)} | ${formatCost(m.cost)} |`
+          `${formatThousands(m.totalTokens ?? m.peakInputTokens)} | ${formatCost(m.cost)} |`
       )
     }
     lines.push("")
@@ -233,7 +220,7 @@ export function buildMarkdown(data: AnalyzeExportData): string {
 
   // ── Session cost ──────────────────────────────────────────────────────────
   if (data.sessionCost > 0) {
-    lines.push(`## Session cost`)
+    lines.push(`## ${analyzeCostLabel(data.usageScope?.cost)}`)
     lines.push("")
     lines.push(formatCost(data.sessionCost))
     lines.push("")
@@ -248,7 +235,7 @@ export function buildMarkdown(data: AnalyzeExportData): string {
     for (const h of data.hotspotResults) {
       lines.push(
         `| ${escapeMarkdownCell(h.category)} | ${escapeMarkdownCell(h.label)} | ` +
-          `${formatThousands(h.tokens)} | ${h.formattedRatio}x avg |`
+          `${formatThousands(h.tokens)} | ${h.formattedRatio}x ${data.usageScope ? "median" : "avg"} |`
       )
     }
     lines.push("")
@@ -291,6 +278,7 @@ export function buildJson(data: AnalyzeExportData): string {
       toolDefsTokens: data.toolDefsTokens,
       syntheticTokens: data.syntheticTokens,
       sessionCost: round2(data.sessionCost),
+      ...(data.usageScope ? { usageScope: data.usageScope } : {}),
       categories: data.categories.map((cat) => ({
         name: cat.name,
         totalTokens: cat.totalTokens,
@@ -306,7 +294,7 @@ export function buildJson(data: AnalyzeExportData): string {
         cacheRead: m.cacheRead,
         cacheWrite: m.cacheWrite,
         reasoningTokens: m.reasoningTokens ?? 0,
-        peakInputTokens: m.peakInputTokens,
+        ...(m.totalTokens === undefined ? { peakInputTokens: m.peakInputTokens } : { totalTokens: m.totalTokens }),
         cost: round2(m.cost),
       })),
       switchesCount: data.switchesCount,
@@ -362,14 +350,16 @@ export function buildText(data: AnalyzeExportData): string {
   }
 
   if (data.modelStats.length > 0) {
-    lines.push("Models in Session")
+    lines.push(analyzeModelsLabel(data.usageScope?.models))
+    const input = data.usageScope ? "input (incl. cache writes)" : "input"
+    const output = data.usageScope ? "output (incl. reasoning)" : "output"
     for (const m of data.modelStats) {
       lines.push(
         `  ${m.providerID} / ${m.modelID} — ${m.msgCount} msgs · ` +
-          `${formatTokens(m.inputTokens)} input · ${formatTokens(m.outputTokens)} output · ` +
+          `${formatTokens(m.inputTokens)} ${input} · ${formatTokens(m.outputTokens)} ${output} · ` +
           `${formatThousands(m.cacheRead)} cache read · ${formatThousands(m.cacheWrite)} cache write · ` +
           `${formatThousands(m.reasoningTokens ?? 0)} reasoning · ` +
-          `${formatTokens(m.peakInputTokens)} peak input · ${formatCost(m.cost)}`
+          `${m.totalTokens === undefined ? `${formatTokens(m.peakInputTokens)} peak input` : `${formatTokens(m.totalTokens)} total`} · ${formatCost(m.cost)}`
       )
     }
     if (data.switchesCount > 0) {
@@ -387,14 +377,14 @@ export function buildText(data: AnalyzeExportData): string {
   }
 
   if (data.sessionCost > 0) {
-    lines.push(`Session cost: ${formatCost(data.sessionCost)}`)
+    lines.push(`${analyzeCostLabel(data.usageScope?.cost)}: ${formatCost(data.sessionCost)}`)
     lines.push("")
   }
 
   if (data.hotspotResults.length > 0) {
     lines.push("Unusually Large Messages")
     for (const h of data.hotspotResults) {
-      lines.push(`  ${h.label}  ${formatTokens(h.tokens)}  (${h.formattedRatio}x avg)`)
+      lines.push(`  ${h.label}  ${formatTokens(h.tokens)}  (${h.formattedRatio}x ${data.usageScope ? "median" : "avg"})`)
     }
     lines.push("")
   }
@@ -443,15 +433,22 @@ export function buildAnalyzeExport(format: ExportFormat, data: AnalyzeExportData
  * the shape (including every `AnalysisData` field, the tool-defs/synthetic
  * token counts, and the full raw texts) is guaranteed, not assembled ad hoc.
  */
-export function buildAnalyzeExportData(data: AnalysisData, sessionID: string): AnalyzeExportData {
+export function buildAnalyzeExportData(data: AnalysisData, sessionID: string, usageScope?: AnalyzeUsageScope): AnalyzeExportData {
+  const stats = usageScope ? computeModelsTabLayout(data.modelStats, (m) => summarizeV2ModelStat(m).total).sortedStats : data.modelStats
   return {
     sessionID,
+    ...(usageScope ? { usageScope } : {}),
     messageCount: data.messageCount,
     estimatedTotal: data.estimatedTotal,
     hasToolsSection: data.hasToolsSection,
     categories: mapCategories(data.categories),
     topContributors: data.topContributors.map((e) => ({ label: e.label, tokens: e.tokens })),
-    modelStats: data.modelStats.map(mapModelStat),
+    modelStats: stats.map((model) => {
+      const mapped = mapModelStat(model)
+      if (!usageScope) return mapped
+      const { input, output, total } = summarizeV2ModelStat(model)
+      return { ...mapped, inputTokens: input, outputTokens: output, totalTokens: total }
+    }),
     switchesCount: data.switchesCount,
     compaction: mapCompaction(data.compactionSummary),
     sessionCost: data.sessionCost,
@@ -465,11 +462,11 @@ export function buildAnalyzeExportData(data: AnalysisData, sessionID: string): A
 
 // ─── Mapping helpers ─────────────────────────────────────────────────────────
 
-function mapCategories(categories: Category[]): AnalyzeExportCategory[] {
+function mapCategories(categories: Category[]): Category[] {
   return categories.map((cat) => ({
     name: cat.name,
     totalTokens: cat.totalTokens,
-    entries: cat.entries.map((e: CategoryEntry) => ({ label: e.label, tokens: e.tokens })),
+    entries: cat.entries.map((e) => ({ label: e.label, tokens: e.tokens })),
   }))
 }
 
@@ -488,7 +485,7 @@ function mapModelStat(m: ModelStat): AnalyzeExportModelStat {
   }
 }
 
-function mapCompaction(summary: CompactionSummary | null): AnalyzeExportCompaction | null {
+function mapCompaction(summary: CompactionSummary | null): CompactionSummary | null {
   if (!summary) return null
   return {
     count: summary.count,

@@ -4,8 +4,7 @@
     "moduleResolution": "bundler",
     "target": "esnext",
     "paths": {
-      "@model-usage/*": ["../model-usage/*"],
-      "@jungle-mode/*": ["../jungle-mode/*"]
+      "@model-usage/*": ["../model-usage/*"]
     }
   }
 }

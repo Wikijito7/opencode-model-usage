@@ -16,13 +16,14 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import type { WlibHost } from "../wlib/src/host/types"
 import type { SemanticThemePalette, ThemeColorValue } from "../wlib/src/core/theme"
-import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js"
+import { createEffect, createMemo, onCleanup, onMount } from "solid-js"
 import type { GoQuotaBar } from "../types"
 import { log as logFn } from "../helpers/debug"
 import { isCopilotModel, isOpencodeGoModel, buildUsageHeaderLabel, type ActiveModelInfo } from "../helpers/model"
-import { buildProgressBar, getQuotaLabel, formatDuration } from "../helpers/format"
+import { buildProgressBar, getQuotaLabel, formatDuration, getUsageColor as getUsageThemeColor, getProjectionColor as getProjectionThemeColor, type UsageStatusColors } from "../helpers/format"
 import { projectBurnRate, MIN_ELAPSED_DAYS } from "../helpers/projection"
 import { getDaysInMonth, getDayOfMonth, getMonthEndLabel } from "../helpers/dates"
+import { summarizeV2Usage } from "../helpers/usage-accounting"
 import { PLUGIN_VERSION } from "../version"
 import {
   quotaInfo,
@@ -31,62 +32,15 @@ import {
   goQuota,
   goQuotaLoading,
   goQuotaError,
-  goAuthAvailable,
   setActiveQuotaKind,
   refreshCopilotQuota,
   refreshGoQuota,
   retainQuotaRefresh,
   QUOTA_EVENT_MIN_INTERVAL_MS,
 } from "./quota-store"
-import {
-  EMPTY_SIDEBAR_TOTALS,
-  toPricing,
-  buildPricingLookup,
-  computeV2SidebarTotals,
-  sumSidebarTotals,
-  getUsageThemeColor,
-  getProjectionThemeColor,
-  type PricingLookup,
-  type SidebarTotals,
-  type UsageStatusColors,
-} from "./sidebar-domain"
+import { copilotQuotaUsage, type SidebarTotals } from "./sidebar-domain"
 
 const log = logFn
-
-// Optional timing instrumentation for the slow 20k→32k→90M family climb.
-// Off by default: the helper stays, the forced logging does not run hot paths.
-const FORCE_DEBUG_FAMILY_TIMING = false
-
-function familyTiming(label: string, detail?: unknown): void {
-  if (!FORCE_DEBUG_FAMILY_TIMING) return
-  const stamp = `[family-timing] t=${Date.now()} perf=${performance.now().toFixed(1)}ms`
-  if (detail === undefined) {
-    log(`${stamp} ${label}`)
-    return
-  }
-  let serialized: string
-  try {
-    serialized = JSON.stringify(detail)
-  } catch {
-    serialized = String(detail)
-  }
-  log(`${stamp} ${label}`, serialized)
-}
-
-function totalsDetail(totals: SidebarTotals): Record<string, number> {
-  return {
-    peakInput: totals.peakInputTokens,
-    nonCachedInput: totals.nonCachedInput,
-    output: totals.outputTokens,
-    cacheRead: totals.cacheRead,
-    cacheWrite: totals.cacheWrite,
-    inputCost: +totals.inputCost.toFixed(6),
-    outputCost: +totals.outputCost.toFixed(6),
-  }
-}
-
-/** How often the (cheap) telemetry fingerprint may trigger a totals rebuild. */
-const TOTALS_THROTTLE_MS = 200
 
 log(`=== usage-sidebar(v2) v${PLUGIN_VERSION} loaded ===`)
 
@@ -204,31 +158,7 @@ export interface UsageSidebarProps {
   context: Plugin.Context
   host: WlibHost<SemanticThemePalette>
   session_id: string
-  /**
-   * Authoritative family totals from the persistent-message DB, injected by
-   * `sidebar-data.tsx` (stale-while-revalidate). When set, the sidebar renders
-   * these instead of aggregating the in-memory `message.list` window (which
-   * only holds the newest ~20 messages). A plain value or a Solid accessor is
-   * accepted; `null`/omitted — including the first paint before the deferred
-   * DB refresh lands — falls back to the in-memory aggregation below.
-   */
-  familyTotals?: SidebarTotals | (() => SidebarTotals | null) | null
-  /**
-   * Price index built once by the DB wrapper from the same model catalog. When
-   * provided, the in-memory fallback reuses it instead of rebuilding an
-   * identical Map on every catalog change.
-   */
-  pricingLookup?: PricingLookup | (() => PricingLookup) | null
-}
-
-function readProvidedPricing(value: UsageSidebarProps["pricingLookup"]): PricingLookup | null {
-  if (typeof value === "function") return value()
-  return value ?? null
-}
-
-function readInjectedTotals(value: UsageSidebarProps["familyTotals"]): SidebarTotals | null {
-  if (typeof value === "function") return value()
-  return value ?? null
+  familyTotals: () => SidebarTotals
 }
 
 function UsageSidebar(props: UsageSidebarProps) {
@@ -245,130 +175,7 @@ function UsageSidebar(props: UsageSidebarProps) {
     () => isOpencodeGoModel(currentModel() ?? "") || isOpencodeGoModel(currentProvider() ?? ""),
   )
 
-  // Pricing is built only when the location's model catalog changes, never per
-  // streaming delta, and only when the wrapper did not hand us its index. The
-  // lookup is a Map so per-message resolution is O(1).
-  const pricing = createMemo<PricingLookup>(() => {
-    const provided = readProvidedPricing(props.pricingLookup)
-    if (provided) return provided
-    return buildPricingLookup(toPricing(props.context.data.location.model.list(props.context.location)))
-  })
-
-  const familyIDs = createMemo(() => {
-    const family = props.context.data.session.family(props.session_id)
-    return family.length > 0 ? family : [props.session_id]
-  })
-
-  /**
-   * Cheap reactive fingerprint of everything that can change the totals.
-   *
-   * Streaming text/tool deltas mutate a message's `content`, which totals do
-   * not read; only token/cost numbers, the per-message model identity (pricing
-   * input) and the message count are touched here. This keeps the expensive
-   * aggregation from re-running on every delta.
-   */
-  function totalsFingerprint(): string {
-    let count = 0
-    let input = 0
-    let output = 0
-    let read = 0
-    let write = 0
-    let cost = 0
-    const modelKeys: string[] = []
-    for (const id of familyIDs()) {
-      const messages = props.context.data.session.message.list(id) ?? []
-      count += messages.length
-      for (const raw of messages) {
-        if (!raw || typeof raw !== "object") continue
-        const m = raw as {
-          type?: string
-          tokens?: { input?: number; output?: number; cache?: { read?: number; write?: number } }
-          cost?: number
-          model?: { id?: string; providerID?: string }
-        }
-        if (m.type !== "assistant" || !m.tokens) continue
-        input += m.tokens.input ?? 0
-        output += m.tokens.output ?? 0
-        read += m.tokens.cache?.read ?? 0
-        write += m.tokens.cache?.write ?? 0
-        cost += m.cost ?? 0
-        // Pricing is resolved per message, so a model swap must invalidate the
-        // totals even when every token/cost counter is unchanged.
-        modelKeys.push(`${m.model?.providerID ?? ""}/${m.model?.id ?? ""}`)
-      }
-    }
-    return `${count}:${input}:${output}:${read}:${write}:${cost}:${modelKeys.join(",")}`
-  }
-
-  const [totals, setTotals] = createSignal<SidebarTotals>(EMPTY_SIDEBAR_TOTALS)
-
-  function computeTotalsNow() {
-    const injected = readInjectedTotals(props.familyTotals)
-    if (injected) {
-      familyTiming("setTotals injected", totalsDetail(injected))
-      setTotals(injected)
-      return
-    }
-    // Reads run outside the reactive effect (timer / leading edge untracked),
-    // so they observe the current store without subscribing the effect to it.
-    const lookup = pricing()
-    const perSession: SidebarTotals[] = []
-    for (const id of familyIDs()) {
-      const messages = props.context.data.session.message.list(id) ?? []
-      perSession.push(computeV2SidebarTotals(messages, lookup))
-    }
-    const totals = sumSidebarTotals(perSession)
-    familyTiming("setTotals in-memory", { sessions: perSession.length, ...totalsDetail(totals) })
-    setTotals(totals)
-  }
-
-  let totalsTimer: ReturnType<typeof setTimeout> | undefined
-  let lastTotalsAt = 0
-
-  function scheduleTotals() {
-    const now = Date.now()
-    const elapsed = now - lastTotalsAt
-    if (elapsed >= TOTALS_THROTTLE_MS) {
-      lastTotalsAt = now
-      computeTotalsNow()
-      return
-    }
-    if (totalsTimer !== undefined) return
-    totalsTimer = setTimeout(() => {
-      totalsTimer = undefined
-      lastTotalsAt = Date.now()
-      computeTotalsNow()
-    }, TOTALS_THROTTLE_MS - elapsed)
-  }
-
-  createEffect(() => {
-    props.session_id
-    // Read the injected accessor first: while the DB family totals are present
-    // they are authoritative, so the expensive in-memory scan (fingerprint over
-    // every assistant message + pricing resolution) is skipped entirely. When
-    // they become `null` (first paint, session switch, DB gone) this effect
-    // re-runs through the accessor and falls back to the aggregation below.
-    const injected = readInjectedTotals(props.familyTotals)
-    if (injected) {
-      familyTiming("setTotals injected (effect)", totalsDetail(injected))
-      setTotals(injected)
-      return
-    }
-
-    // Track the cheap inputs only; the heavy work is scheduled untracked.
-    totalsFingerprint()
-    pricing()
-    familyIDs()
-    props.session_id
-    untrack(scheduleTotals)
-  })
-
-  onCleanup(() => {
-    if (totalsTimer !== undefined) {
-      clearTimeout(totalsTimer)
-      totalsTimer = undefined
-    }
-  })
+  const totals = () => props.familyTotals()
 
   // Reactive quota: a model that resolves after mount (or a mid-session model
   // switch) immediately points the store at the right quota source. The store
@@ -411,13 +218,8 @@ function UsageSidebar(props: UsageSidebarProps) {
   const { fg, muted, success, warning, red } = props.host.theme()
   const statusColors: UsageStatusColors = { success, warning, red }
 
-  const usagePercentage = createMemo(() => {
-    const quota = quotaInfo()
-    if (!quota || quota.unlimited) return 0
-    const used = quota.entitlement * (1 - quota.percentRemaining / 100) + quota.overageCount
-    if (quota.entitlement === 0) return 0
-    return (used / quota.entitlement) * 100
-  })
+  const quotaUsage = createMemo(() => copilotQuotaUsage(quotaInfo()))
+  const usagePercentage = () => quotaUsage().percent
 
   const usageColor = createMemo(() => getUsageThemeColor(usagePercentage(), statusColors))
   const hasActiveModel = createMemo(() => !!activeModelInfo())
@@ -436,23 +238,21 @@ function UsageSidebar(props: UsageSidebarProps) {
     return Math.round((cacheRead / total) * 100)
   })
 
+  const usageTokens = createMemo(() => {
+    const t = totals()
+    return summarizeV2Usage({ input: t.nonCachedInput, output: t.outputTokens, cacheWrite: t.cacheWrite, reasoning: t.reasoningTokens })
+  })
+
   return (
     <box flexDirection="column" gap={0}>
       {hasActiveModel() ? (
         <>
           <text fg={fg}><strong>{providerLabel()}</strong></text>
-          <text fg={muted}>Cost estimation</text>
-          {/*
-            ↑ is billed (non-cached) input. Cache-read tokens are the cached
-            context re-sent on every call, so their family-wide sum is not a
-            measure of how much the user typed; showing it as ↑ inflated the
-            line by orders of magnitude (191M vs ~2M billed). Cache read is
-            reported on its own ◎ line, matching the /usage dialog. The $
-            shard stays input-side (billed + cache pricing); tokens are
-            billed-only.
-          */}
-          <text fg={fg}>{("↑ " + (totals().nonCachedInput ?? 0).toLocaleString() + " tokens").padEnd(26) + "$" + totals().inputCost.toFixed(2)}</text>
-          <text fg={fg}>{("↓ " + totals().outputTokens.toLocaleString() + " tokens").padEnd(26) + "$" + totals().outputCost.toFixed(2)}</text>
+          <text fg={muted}>{totals().ledger.unavailable ? "Loaded sessions · split unavailable" : totals().ledger.projected ? "Usage (loaded sessions)" : "Cost estimation"}</text>
+          <text fg={fg}>{("↑ " + usageTokens().input.toLocaleString() + " tokens").padEnd(26)
+            + (totals().ledger.pending ? (totals().ledger.unavailable ? "—" : "…") : "$" + totals().inputCost.toFixed(2))}</text>
+          <text fg={fg}>{("↓ " + usageTokens().output.toLocaleString() + " tokens").padEnd(26)
+            + (totals().ledger.pending ? (totals().ledger.unavailable ? "—" : "…") : "$" + totals().outputCost.toFixed(2))}</text>
           {(totals().reasoningTokens ?? 0) > 0 ? (
             <text fg={muted}>{"✦ " + (totals().reasoningTokens ?? 0).toLocaleString() + " reasoning"}</text>
           ) : null}
@@ -466,8 +266,10 @@ function UsageSidebar(props: UsageSidebarProps) {
             <text fg={fg}>{cacheHitRate() + "% cache hit"}</text>
           ) : null}
           <text fg={fg}>
-            {"Total".padEnd(26) + "$" + ((totals().inputCost ?? 0) + (totals().outputCost ?? 0)).toFixed(2)}
+            {"Total".padEnd(26) + (totals().ledger.totalCost === null ? "…" : "$" +
+              (totals().ledger.totalCost ?? 0).toFixed(2))}
           </text>
+          {totals().ledger.totalCost === 0 && isOpenCodeGoActive() ? <text fg={muted}>reported $0</text> : null}
           {isCopilotActive() ? (
             <>
               <text fg={muted}>Monthly quota</text>
@@ -481,7 +283,7 @@ function UsageSidebar(props: UsageSidebarProps) {
                   <text fg={usageColor()}>{usagePercentage().toFixed(1)}% used</text>
                   <text fg={usageColor()}>{buildProgressBar(usagePercentage())}</text>
                   <text fg={fg}>
-                    {(quotaInfo()!.entitlement - quotaInfo()!.remaining).toLocaleString()} / {quotaInfo()!.entitlement.toLocaleString()} {getQuotaLabel(quotaInfo()!)}
+                    {quotaUsage().used.toLocaleString()} / {quotaInfo()!.entitlement.toLocaleString()} {getQuotaLabel(quotaInfo()!)}
                   </text>
                   {renderProjectionLine(usagePercentage(), muted, statusColors)}
                 </box>
@@ -506,10 +308,8 @@ function UsageSidebar(props: UsageSidebarProps) {
               ) : (
                 <box flexDirection="column" gap={0}>
                   <text fg={muted}>
-                    {goAuthAvailable() ? (goQuotaError() ?? "Unable to fetch Go quota") : "No Go credentials configured"}
+                    {goQuotaError() ?? "Unable to fetch Go quota"}
                   </text>
-                  <text fg={muted}>Set OPENCODE_GO_API_KEY (or run opencode auth)</text>
-                  <text fg={muted}>Legacy: OPENCODE_GO_AUTH_COOKIE + OPENCODE_GO_WORKSPACE_ID</text>
                 </box>
               )}
             </>

@@ -20,8 +20,14 @@ import { ACCOUNTING_VERSION, isAccountingStale } from "@model-usage/usage-domain
 // the mock is still active (flushing after restore would write to disk).
 
 let writeSpy: ReturnType<typeof spyOn>
+let diskSpies: Array<{ mockRestore(): void }>
 
 beforeEach(() => {
+  diskSpies = [
+    spyOn(fs, "existsSync").mockImplementation(() => false),
+    spyOn(fs, "mkdirSync").mockImplementation(() => undefined),
+    spyOn(fs, "renameSync").mockImplementation(() => {}),
+  ]
   writeSpy = spyOn(fs, "writeFileSync").mockImplementation(() => {})
   writeSpy.mockClear()
 })
@@ -30,6 +36,7 @@ afterEach(() => {
   // Flush any pending debounced save while writeFileSync is still mocked.
   flushDiskSave()
   writeSpy.mockRestore()
+  for (const spy of diskSpies) spy.mockRestore()
 })
 
 // ─── Suite 1: migrateV3Cache ─────────────────────────────────────────────────

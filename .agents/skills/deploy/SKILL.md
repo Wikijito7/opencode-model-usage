@@ -24,6 +24,10 @@ from it automatically — **no separate HOME is required**:
 - `LIVE="$HOME/.config/opencode/plugins"` — the one normal root both `opencode`
   (v1) and `opencode2` (v2) read.
 
+If the user identifies a project-local `.opencode/plugins` install, use that
+path instead. Verify its physical destination with `pwd -P` before syncing;
+a symlink can make that install shared across multiple projects.
+
 How each generation picks its entries from that shared root:
 
 - **Server (both):** the flat `model-usage-server.ts` default-exports
@@ -89,8 +93,9 @@ $LIVE/                                # $HOME/.config/opencode/plugins
   in the sync command.)
 - **Never sync Markdown** (or any docs): `*.md` and `docs/` are excluded, so the
   repository's documentation is never copied into a live plugins tree.
-- Preserve runtime artifacts (never delete): `.usage-cache.json`,
-  `system-tokens.json`, `tool-defs.json`, `logs/`. Because the sync is additive,
+- Preserve legacy runtime artifacts (never delete): `.usage-cache.json`,
+  `system-tokens.json`, `tool-defs.json`, `logs/`. Active Model Usage databases
+  and logs live in the cache directory and are never deployment inputs. Because the sync is additive,
   any runtime-generated file written into a live `model-usage/` dir is left
   untouched even when it is not in the excludes.
 - Preserve hand-edited config (`tui.json`, `opencode.json(c)`, `cli.json`) and
@@ -116,7 +121,7 @@ cp "$SRC/model-usage.tsx" "$SRC/model-usage-server.ts" "$LIVE/"
 #    deletes (so unknown runtime files and foreign content survive). Tests,
 #    Markdown, VCS metadata and known runtime artifacts are excluded.
 rsync -a \
-  --exclude '*.test.ts' \
+  --exclude '*.test.ts' --exclude '*-runner.ts' --exclude '/wlib/test/' --exclude 'tests/' \
   --exclude '.git' --exclude '.github/' --exclude '.gitignore' \
   --exclude 'tsconfig.json' --exclude '*.md' --exclude 'docs/' --exclude 'LICENSE' \
   --exclude '*.bak' \

@@ -20,15 +20,13 @@ import { onMount, onCleanup, createSignal, createMemo, createEffect } from "soli
 import { log } from "../helpers/debug"
 import { buildBar, fmt, truncateLabel, fmtCompact, fmtCost } from "../helpers/format"
 import { writeClipboard } from "../wlib/src/core/clipboard"
-import type { CompactionSummary } from "../helpers/compaction"
 import { computeModelsTabLayout } from "../helpers/model-tab"
-import type { ModelStat } from "../helpers/models"
+import { summarizeV2ModelStat, summarizeV2SessionUsage } from "../helpers/usage-accounting"
 import { calcCacheHitRate } from "../helpers/cost"
 import { makeScrollState } from "../wlib/src/core/scroll"
 import { registerDialogKeyLayer, type KeyBinding } from "../wlib/src/core/keys"
 import { registerSlashCommand } from "../wlib/src/core/command"
-import { createLoadGuard } from "../wlib/src/core/reload"
-import { loadSystemSnapshot, loadBaselineTokens, loadFinalSystemOverride, analyzeSessionMessages, type AnalysisData, type CategoryEntry, type Category, type FormattedHotspotResult } from "../analyze-domain"
+import type { AnalysisData, Category, CategoryEntry } from "../analyze-domain"
 import { useDialogSizing } from "../wlib/src/ui/dialog"
 import { buildHelpRows } from "../wlib/src/core/help"
 import { HelpOverlay } from "../wlib/src/ui/help-overlay"
@@ -36,12 +34,12 @@ import { type Exportable } from "../wlib/src/core/export"
 import { createExportController } from "../wlib/src/ui/export-controller"
 import { createOwnedInstance } from "../wlib/src/ui/owned-instance"
 import { CopiedFlash } from "../wlib/src/ui/copied-flash"
-import { buildAnalyzeExport, buildAnalyzeExportData, ANALYZE_EXPORT_FORMATS } from "../helpers/export/analyze"
+import { analyzeCostLabel, analyzeModelsLabel, buildAnalyzeExport, buildAnalyzeExportData, ANALYZE_EXPORT_FORMATS } from "../helpers/export/analyze"
 import { PLUGIN_NAME, PLUGIN_VERSION } from "../version"
-import { toLegacyMessages } from "./message-adapter"
-import * as familyData from "./family-data"
-import type { FamilyUsageSnapshot } from "./family-data"
-import type { FamilyTotals } from "../db"
+import { requestSessionAnalysis } from "./session-analysis-client"
+import type { UsageLedgerClient } from "./usage-ledger-client"
+import type { LedgerFamilySnapshot } from "./usage-ledger-worker"
+import { resolveHostDatabasePath } from "../helpers/paths"
 
 /**
  * Namespaced v2 command id. Every v2 plugin command lives under the
@@ -51,94 +49,13 @@ import type { FamilyTotals } from "../db"
  */
 export const ANALYZE_COMMAND_ID = "model-usage.analyze.show"
 
-/** Structural subset of a v2 session message used for change detection. */
-interface RawMessageShape {
-  readonly id?: string
-  readonly type?: string
-  readonly text?: string
-  readonly description?: string
-  readonly status?: string
-  readonly tokens?: {
-    readonly input?: number
-    readonly output?: number
-    readonly reasoning?: number
-    readonly cache?: { readonly read?: number; readonly write?: number }
-  }
-  readonly cost?: number
-  readonly model?: { readonly id?: string; readonly providerID?: string }
-  readonly files?: readonly unknown[]
-  readonly agents?: readonly unknown[]
-  readonly skills?: readonly { readonly text?: string }[]
-  readonly content?: readonly {
-    readonly type?: string
-    readonly text?: string
-    readonly state?: { readonly content?: readonly { readonly text?: string; readonly uri?: string }[] }
-  }[]
-}
+const recentAnalysis = new Map<string, { revision: string; analysis: AnalysisData; family: LedgerFamilySnapshot | null }>()
+const MAX_RECENT_ANALYSES = 3
+type ConversationUsage = Pick<UsageLedgerClient, "conversationModels" | "subscribe">
 
-/**
- * Cheap fingerprint of the projected message list.
- *
- * The 60s auto-poll re-reads the host's message projection every tick even when
- * nothing changed. Re-running `toLegacyMessages` + `analyzeSessionMessages`
- * (and re-reading the system snapshot / SQLite baseline they depend on) over an
- * unchanged list is pure waste. Lengths and telemetry counters are O(#parts)
- * and change whenever content is appended or a turn completes; an unchanged
- * fingerprint means the analysis inputs are unchanged, so the previous result
- * is reused.
- */
-function messagesSignature(messages: readonly unknown[]): string {
-  const parts: string[] = [String(messages.length)]
-  for (const item of messages) {
-    if (!item || typeof item !== "object") {
-      parts.push("-")
-      continue
-    }
-    const m = item as RawMessageShape
-    let sig = `${m.id ?? ""}:${m.type ?? ""}`
-    switch (m.type) {
-      case "assistant": {
-        const t = m.tokens
-        let contentCount = 0
-        let visibleLen = 0
-        const content = Array.isArray(m.content) ? m.content : []
-        for (const c of content) {
-          if (!c || typeof c !== "object") continue
-          contentCount++
-          visibleLen += c.text?.length ?? 0
-          const outputs = Array.isArray(c.state?.content) ? c.state.content : []
-          for (const out of outputs) {
-            if (!out || typeof out !== "object") continue
-            visibleLen += (out.text?.length ?? 0) + (out.uri?.length ?? 0)
-          }
-        }
-        sig += `:${t?.input ?? 0},${t?.output ?? 0},${t?.reasoning ?? 0},${t?.cache?.read ?? 0},${t?.cache?.write ?? 0},${m.cost ?? 0}:${contentCount}:${visibleLen}:${m.model?.providerID ?? ""}/${m.model?.id ?? ""}`
-        break
-      }
-      case "user": {
-        let len = m.text?.length ?? 0
-        const skills = Array.isArray(m.skills) ? m.skills : []
-        for (const skill of skills) len += skill?.text?.length ?? 0
-        sig += `:${len}:${m.files?.length ?? 0}:${m.agents?.length ?? 0}:${skills.length}`
-        break
-      }
-      case "synthetic":
-      case "system":
-      case "skill":
-        sig += `:${m.text?.length ?? 0}:${m.description?.length ?? 0}`
-        break
-      case "compaction":
-        sig += `:${m.status ?? ""}`
-        break
-      default:
-        break
-    }
-    parts.push(sig)
-  }
-  return parts.join("|")
-}
+export function clearRecentAnalysis() { recentAnalysis.clear() }
 
-export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: string) {
+export function openAnalyze(host: WlibHost, sessionID: string, ledger: ConversationUsage) {
   if (!sessionID) {
     host.dialog.show(() => {
       const { fg, muted } = host.theme()
@@ -167,49 +84,47 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
     : sessionID
 
   // ── State ─────────────────────────────────────────────────────────
-  const [loading, setLoading] = createSignal(true)
+  const cacheKey = JSON.stringify([resolveHostDatabasePath(), sessionID])
+  const cached = recentAnalysis.get(cacheKey)
+  const [analysis, setAnalysis] = createSignal<AnalysisData | undefined>(cached?.analysis)
+  const [showLoading, setShowLoading] = createSignal(false)
   const [errorMsg, setErrorMsg] = createSignal("")
-  const [categories, setCategories] = createSignal<Category[]>([])
-  const [estimatedTotal, setEstimatedTotal] = createSignal<number>(0)
-  const [topContributors, setTopContributors] = createSignal<CategoryEntry[]>([])
-  const [hasToolsSection, setHasToolsSection] = createSignal(false)
-  const [messageCount, setMessageCount] = createSignal<number>(0)
+  const [familyUsage, setFamilyUsage] = createSignal<LedgerFamilySnapshot | null>(cached?.family ?? null)
+  const recordedModels = () => familyUsage()?.models ?? []
+  const categories = () => analysis()?.categories ?? []
+  const estimatedTotal = () => analysis()?.estimatedTotal ?? 0
+  const topContributors = () => analysis()?.topContributors ?? []
+  const hasToolsSection = () => analysis()?.hasToolsSection ?? false
+  const messageCount = () => analysis()?.messageCount ?? 0
+  const rawSystemText = () => analysis()?.rawSystemText ?? ""
+  const rawToolDefsText = () => analysis()?.rawToolDefsText ?? ""
+  const familyModels = () => recordedModels().length > 0
+  const modelStats = () => familyModels() ? recordedModels() : analysis()?.modelStats ?? []
+  const switchesCount = () => analysis()?.switchesCount ?? 0
+  const compactionSummary = () => analysis()?.compactionSummary ?? null
+  const familyTotals = () => familyUsage()?.totals ?? null
+  const sessionCost = () => familyTotals()?.cost ?? analysis()?.sessionCost ?? 0
+  const hotspotResults = () => analysis()?.hotspotResults ?? []
+  const toolDefsTokens = () => analysis()?.toolDefsTokens ?? 0
+  const syntheticTokens = () => analysis()?.syntheticTokens ?? 0
   const [activeTab, setActiveTab] = createSignal(0)
   const [showRaw, setShowRaw] = createSignal(false)
-  const [rawSystemText, setRawSystemText] = createSignal("")
-  const [rawToolDefsText, setRawToolDefsText] = createSignal("")
-  const [modelStats, setModelStats] = createSignal<ModelStat[]>([])
-  const [switchesCount, setSwitchesCount] = createSignal<number>(0)
-  const [compactionSummary, setCompactionSummary] = createSignal<CompactionSummary | null>(null)
-  const [sessionCost, setSessionCost] = createSignal<number>(0)
-  const [familyTotals, setFamilyTotals] = createSignal<FamilyTotals | null>(null)
-  const [hotspotResults, setHotspotResults] = createSignal<FormattedHotspotResult[]>([])
   const [expandedHotspotIndex, setExpandedHotspotIndex] = createSignal<number | null>(null)
-  const [copiedFlash, setCopiedFlash] = createSignal<boolean>(false)
-  const [toolDefsTokens, setToolDefsTokens] = createSignal<number>(0)
-  const [syntheticTokens, setSyntheticTokens] = createSignal<number>(0)
+  const [copiedFlash, setCopiedFlash] = createSignal(false)
   const [showHelp, setShowHelp] = createSignal(false)
 
   let pollInterval: ReturnType<typeof setInterval> | null = null
   let cleanupKeyLayer: (() => void) | null = null
   let copiedTimeout: ReturnType<typeof setTimeout> | null = null
   let disposed = false
-  let startTimer: ReturnType<typeof setTimeout> | null = null
-  // Per-dialog analysis cache. `null` means "never analyzed"; an unchanged
-  // fingerprint on the 60s poll reuses the previous result wholesale.
-  let lastSignature: string | null = null
-  // Family aggregates are session-scoped (not message-list scoped), so their
-  // in-flight results are ordered by this counter instead of the analysis
-  // generation: a newer request (reload, reopened dialog) wins, an old one is
-  // dropped.
-  let familyRequestSeq = 0
-  // The server debounces its snapshot writes, so a message can be projected
-  // before `system-tokens.json`/`tool-defs.json` land. One settle pass after a
-  // change picks those up without re-reading on every poll.
-  let settleTimeout: ReturnType<typeof setTimeout> | null = null
-  const SNAPSHOT_SETTLE_MS = 1500
+  let startTimer: ReturnType<typeof setTimeout> | undefined
+  let loadingTimer: ReturnType<typeof setTimeout> | undefined
+  let familyTimer: ReturnType<typeof setTimeout> | undefined
+  let requestSeq = 0
+  let familySeq = 0
+  let revision = cached?.revision
+  let checkFamily = true
   const scroll = makeScrollState(createSignal)
-  const loadGuard = createLoadGuard()
 
   // ── Tabs ─────────────────────────────────────────────────────────
   const tabs = createMemo(() => {
@@ -242,8 +157,8 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
   const exportable: Exportable = {
     formats: ANALYZE_EXPORT_FORMATS,
     build: (format) => {
-      if (loading()) return ""
-      const analysis: AnalysisData = {
+      if (!analysis()) return ""
+      const exportData: AnalysisData = {
         categories: categories(),
         estimatedTotal: estimatedTotal(),
         topContributors: topContributors(),
@@ -259,7 +174,10 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
         toolDefsTokens: toolDefsTokens(),
         syntheticTokens: syntheticTokens(),
       }
-      return buildAnalyzeExport(format, buildAnalyzeExportData(analysis, sessionID))
+      return buildAnalyzeExport(format, buildAnalyzeExportData(exportData, sessionID, {
+        models: familyModels() ? "conversation" : "current-session",
+        cost: familyTotals() ? "conversation" : "current-session",
+      }))
     },
   }
   // The export controller is materialized lazily on the dialog's first render
@@ -293,129 +211,65 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
     { key: "escape",   cmd: "analyze.escape",      desc: "Close" },
   ]
 
-  // ── Data loader ───────────────────────────────────────────────────
-  /**
-   * Patch in the authoritative DB family aggregates.
-   *
-   * Runs off the paint path: the worker (or, when disabled, the cached shared
-   * handle) answers after the in-memory analysis is already visible, then
-   * upgrades the model stats, session cost and token accounting. A newer
-   * request or a closed dialog discards the result.
-   */
-  function applyFamilyUsage(sessionID: string, seq: number): void {
-    const apply = (family: FamilyUsageSnapshot | null): void => {
-      if (disposed || seq !== familyRequestSeq) return
-      if (family) {
-        if (family.breakdown.length > 0) {
-          setModelStats(familyData.modelStatsFromBreakdown(family.breakdown))
-        }
-        setSessionCost(family.totals.cost)
-      }
-      setFamilyTotals(family?.totals ?? null)
+  // The worker loads every stored message and snapshot, then analyzes the transcript.
+  // Refreshes replace the displayed analysis atomically; they never blank its tabs.
+  function rememberAnalysis() {
+    const data = analysis()
+    if (!data || revision === undefined) return
+    recentAnalysis.delete(cacheKey)
+    recentAnalysis.set(cacheKey, { revision, analysis: data, family: familyUsage() })
+    if (recentAnalysis.size > MAX_RECENT_ANALYSES) {
+      const oldest = recentAnalysis.keys().next().value
+      if (oldest !== undefined) recentAnalysis.delete(oldest)
     }
+  }
 
-    const request = (familyData as { requestFamilyUsage?: (id: string) => Promise<FamilyUsageSnapshot | null> })
-      .requestFamilyUsage
-    if (typeof request === "function") {
-      request(sessionID).then(apply, () => apply(null))
+  async function loadAnalysis(force = false) {
+    if (disposed) return
+    const seq = ++requestSeq
+    setErrorMsg("")
+    if (!analysis() && loadingTimer === undefined) {
+      loadingTimer = setTimeout(() => { if (!disposed) setShowLoading(true) }, 500)
+    }
+    const result = await requestSessionAnalysis(sessionID, force ? undefined : revision)
+    if (disposed || seq !== requestSeq) return
+    clearTimeout(loadingTimer)
+    loadingTimer = undefined
+    setShowLoading(false)
+    if (!result) {
+      setErrorMsg("Could not read the full session history from the OpenCode database.")
       return
     }
-    apply(familyData.loadFamilyUsage(sessionID))
-  }
-
-  function loadAnalysis(force = false, settle = !force) {
-    const gen = loadGuard.invalidate()
-    try {
-      // v2 data API: reactive, host-projected session messages.
-      const rawMessages = context.data.session.message.list(sessionID) ?? []
-      const signature = messagesSignature(rawMessages)
-      const previousSignature = lastSignature
-      // Cache hit: the poll re-projects the same list every tick. Snapshots are
-      // captured once per request, so an unchanged message list means the
-      // snapshot/baseline inputs are unchanged too — skip both the file/SQLite
-      // reads and the full analysis pass.
-      if (!force && lastSignature !== null && signature === lastSignature) {
-        log("analyze: message fingerprint unchanged, reusing cached analysis")
-        setLoading(false)
-        return
-      }
-
-      const messages = toLegacyMessages(rawMessages)
-      if (!loadGuard.isCurrent(gen)) { log("analyze: stale fetch, discarding"); return }
-      // Display the raw projected count (includes host notices/markers the
-      // adapter intentionally folds or skips) so the header reflects the real
-      // session, not just token-bearing messages.
-      setMessageCount(rawMessages.length)
-      log("=== analyze(v2): loaded", messages.length, "messages (", rawMessages.length, "raw ) for session", sessionID, "===")
-
-      if (messages.length === 0) {
-        lastSignature = signature
-        // Cancel any family request from a previous visit of this dialog.
-        familyRequestSeq++
-        setFamilyTotals(null)
-        setLoading(false)
-        return
-      }
-
-      const serverSnapshot = loadSystemSnapshot(sessionID)
-      const baselineTokens = loadBaselineTokens(sessionID)
-      const finalSystemOverride = loadFinalSystemOverride(sessionID)
-
-      const data = analyzeSessionMessages(messages, sessionID, serverSnapshot, baselineTokens, finalSystemOverride)
-      lastSignature = signature
-
-      setRawSystemText(data.rawSystemText)
-      setRawToolDefsText(data.rawToolDefsText)
-      setCategories(data.categories)
-      setEstimatedTotal(data.estimatedTotal)
-      setTopContributors(data.topContributors)
-      setHasToolsSection(data.hasToolsSection)
-      setModelStats(data.modelStats)
-      setSwitchesCount(data.switchesCount)
-      setCompactionSummary(data.compactionSummary)
-      setSessionCost(data.sessionCost)
-      setHotspotResults(data.hotspotResults)
-      setToolDefsTokens(data.toolDefsTokens)
-      setSyntheticTokens(data.syntheticTokens)
-
-      // Authoritative family aggregates (DB) upgrade model stats and session
-      // cost after the in-memory analysis is committed. They are requested
-      // through the worker and land asynchronously, so this paint is never
-      // blocked on a SQLite scan; what is set above stays visible until (or
-      // unless) they arrive.
-      applyFamilyUsage(sessionID, ++familyRequestSeq)
-
-      setLoading(false)
-      setTimeout(() => scroll.checkOverflow(), 50)
-
-      // Fresh inputs may still be settling on disk (the server coalesces its
-      // writes). Re-run once shortly after a *changed* list — never on the
-      // first load (nothing is settling) and never from the forced pass itself
-      // (it would loop) — instead of re-reading on every 60s poll.
-      if (settle && previousSignature !== null) {
-        if (settleTimeout) clearTimeout(settleTimeout)
-        settleTimeout = setTimeout(() => {
-          settleTimeout = null
-          loadAnalysis(true, false)
-        }, SNAPSHOT_SETTLE_MS)
-      }
-    } catch (err) {
-      setErrorMsg(String(err))
-      setLoading(false)
+    if (result.kind === "ready") {
+      revision = result.revision
+      setAnalysis({ ...result.analysis, messageCount: result.messageCount })
+      rememberAnalysis()
+      setTimeout(() => { if (!disposed) scroll.checkOverflow() }, 50)
     }
+    if (result.kind === "ready" || checkFamily) await loadFamily(seq)
   }
+
+  async function loadFamily(analysisSeq: number) {
+    const seq = ++familySeq
+    const family = await ledger.conversationModels(sessionID)
+    if (disposed || seq !== familySeq || analysisSeq !== requestSeq || !family) return
+    checkFamily = false
+    const previous = familyUsage()
+    // Keep an already-loaded model list while the new worker catches up.
+    setFamilyUsage(family.models === undefined && previous?.models ? { ...family, models: previous.models } : family)
+    rememberAnalysis()
+  }
+
+  const unsubscribeLedger = ledger.subscribe((ids) => {
+    if (disposed || !analysis()) return
+    const members = familyUsage()?.sessionIDs ?? [sessionID]
+    if (ids !== null && !ids.some((id) => members.includes(id))) return
+    clearTimeout(familyTimer)
+    familyTimer = setTimeout(() => { if (!disposed) void loadFamily(requestSeq) }, 100)
+  })
 
   function reload() {
-    log("analyze: reload triggered")
-    loadGuard.invalidate()
-    setShowRaw(false)
-    setRawSystemText("")
-    setRawToolDefsText("")
-    setToolDefsTokens(0)
-    setSyntheticTokens(0)
-    setLoading(true)
-    // Explicit reload bypasses the fingerprint cache and rereads snapshots.
-    loadAnalysis(true, true)
+    void loadAnalysis(true)
   }
 
   const AUTO_POLL_MS = 60_000
@@ -425,6 +279,19 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
   }
 
   // ── Reactive dialog ──────────────────────────────────────────────
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    requestSeq++
+    clearTimeout(startTimer)
+    clearTimeout(loadingTimer)
+    clearTimeout(familyTimer)
+    unsubscribeLedger()
+    if (pollInterval) clearInterval(pollInterval)
+    if (copiedTimeout) clearTimeout(copiedTimeout)
+    try { cleanupKeyLayer?.() } catch { /* Already disposed. */ }
+  }
+
   host.dialog.show(() => {
     // Materialize the export controller here, inside this render, so its
     // createRoot inherits the dialog's Keymap.Provider context; subsequent
@@ -560,7 +427,7 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
       // Defer the first analysis one tick so the dialog (title, tabs, loading
       // state) paints before any message/file/SQLite work runs.
       startTimer = setTimeout(() => {
-        startTimer = null
+        startTimer = undefined
         if (disposed) return
         loadAnalysis()
       }, 0)
@@ -570,30 +437,7 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
       }, AUTO_POLL_MS)
     })
 
-    onCleanup(() => {
-      disposed = true
-      familyRequestSeq++
-      if (startTimer) {
-        clearTimeout(startTimer)
-        startTimer = null
-      }
-      if (cleanupKeyLayer) {
-        try { cleanupKeyLayer() } catch { /* ignore */ }
-        cleanupKeyLayer = null
-      }
-      if (pollInterval) {
-        clearInterval(pollInterval)
-        pollInterval = null
-      }
-      if (copiedTimeout) {
-        clearTimeout(copiedTimeout)
-        copiedTimeout = null
-      }
-      if (settleTimeout) {
-        clearTimeout(settleTimeout)
-        settleTimeout = null
-      }
-    })
+    onCleanup(dispose)
 
     const safeFmt = (n: number) => (n > 0 ? fmt(n) : "0")
 
@@ -628,22 +472,22 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
           )
         })()}
 
-        <text fg={muted}>{scroll.hasOverflow() && scroll.isScrolled() ? "▲ more above" : " "}</text>
+        <text fg={muted}>{analysis() && errorMsg() ? "Refresh unavailable · showing previous analysis" : scroll.hasOverflow() && scroll.isScrolled() ? "▲ more above" : " "}</text>
 
         <scrollbox
           ref={(el) => scroll.scrollRef = el}
           maxHeight={dialogSizing().maxHeight}
           scrollbarOptions={{ visible: false }}
         >
-          {loading() && categories().length === 0 ? (
-            <text fg={muted}>Loading session messages…</text>
-          ) : errorMsg() ? (
+          {!analysis() && !errorMsg() ? (
+            <text fg={muted}>{showLoading() ? "Loading session history…" : " "}</text>
+          ) : !analysis() && errorMsg() ? (
             <box flexDirection="column" gap={1}>
               <text fg={red}><b>Error Fetching Messages</b></text>
               <text fg={muted}>{errorMsg()}</text>
             </box>
           ) : categories().length === 0 ? (
-            <text fg={muted}>No messages in this session.</text>
+            <text fg={muted}>{messageCount() ? "No analyzable content in this session." : "No messages in this session."}</text>
           ) : (
             (() => {
               const list = tabs()
@@ -800,28 +644,21 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
                   return <text fg={muted}>No model usage data.</text>
                 }
 
-                const { sortedStats } = computeModelsTabLayout(stats)
-                // Raw token total: aggregate context (input + cache read) +
-                // cache write + output. Reasoning is displayed separately
-                // because it overlaps output on most providers.
-                const totalModelTokens = sortedStats.reduce(
-                  (sum, m) => sum + (m.peakInputTokens ?? 0) + (m.cacheWrite ?? 0) + (m.outputTokens ?? 0),
-                  0,
-                )
+                const { sortedStats, totalModelTokens } = computeModelsTabLayout(stats, (m) => summarizeV2ModelStat(m).total)
 
                 return (
                   <box paddingBottom={1}>
-                    <text fg={fg}><b>Models in Session</b></text>
+                    <text fg={fg}><b>{analyzeModelsLabel(familyModels() ? "conversation" : "current-session")}</b></text>
                     <text> </text>
                     <box flexDirection="column" gap={1}>
                       {sortedStats.map((m, i) => {
-                        const modelTokens = (m.peakInputTokens ?? 0) + (m.cacheWrite ?? 0) + (m.outputTokens ?? 0)
-                        const pct = totalModelTokens > 0 ? (modelTokens / totalModelTokens) * 100 : 0
+                        const usage = summarizeV2ModelStat(m)
+                        const pct = totalModelTokens > 0 ? (usage.total / totalModelTokens) * 100 : 0
                         const hitRate = calcCacheHitRate(m.cacheRead, m.inputTokens)
 
                         const parts = [
-                          `↑ ${fmt(m.peakInputTokens)}`,
-                          `↓ ${fmt(m.outputTokens)}`
+                          `↑ ${fmt(usage.input)}`,
+                          `↓ ${fmt(usage.output)}`
                         ]
                         if (hitRate !== null) {
                           parts.push(`cache ${hitRate}% (${fmt(m.cacheRead)} read, ${fmt(m.cacheWrite)} write)`)
@@ -829,7 +666,7 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
                         if ((m.reasoningTokens ?? 0) > 0) {
                           parts.push(`✦ ${fmt(m.reasoningTokens ?? 0)} reasoning`)
                         }
-                        parts.push(`${pct.toFixed(1)}% tokens`)
+                        parts.push(`${fmt(usage.total)} tokens (${pct.toFixed(1)}%)`)
                         if (m.cost > 0) {
                           parts.push(fmtCost(m.cost))
                         }
@@ -876,7 +713,7 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
                     {cost > 0 && (
                       <box flexDirection="column" gap={0}>
                         <text> </text>
-                        <text fg={fg}><b>Session cost</b>: {fmtCost(cost)}</text>
+                        <text fg={fg}><b>{analyzeCostLabel(familyTotals() ? "conversation" : "current-session")}</b>: {fmtCost(cost)}</text>
                       </box>
                     )}
 
@@ -890,7 +727,7 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
                           <text fg={muted}>
                             billed {fmt(t.tokensInput)} · cached {fmt(t.tokensCacheRead)} · write {fmt(t.tokensCacheWrite)} · reasoning {fmt(t.tokensReasoning)} · output {fmt(t.tokensOutput)}
                           </text>
-                          <text fg={muted}>total {fmt(t.tokens)} tokens across {t.sessionCount} {t.sessionCount === 1 ? "session" : "sessions"}</text>
+                          <text fg={muted}>total {fmt(summarizeV2SessionUsage(t).total)} tokens across {t.sessionCount} {t.sessionCount === 1 ? "session" : "sessions"}</text>
                         </box>
                       )
                     })()}
@@ -945,7 +782,7 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
                           return (
                             <box key={res.category + "/" + res.label + "/" + idx} flexDirection="column" gap={0} onMouseUp={() => toggleExpand(idx)}>
                               <text fg={fg}>
-                                {"  "}{isExpanded ? "▾" : "▸"} {res.label}  {fmt(res.tokens)} tok  ({res.formattedRatio}x avg)
+                                {"  "}{isExpanded ? "▾" : "▸"} {res.label}  {fmt(res.tokens)} tok  ({res.formattedRatio}x median)
                               </text>
                               {!isExpanded && (
                                 <text fg={muted}>
@@ -1019,11 +856,12 @@ export function openAnalyze(context: Plugin.Context, host: WlibHost, sessionID: 
   }, () => {
     // Tear down the stable export-controller owner exactly once, covering
     // escape, replacement, and clear/close.
+    dispose()
     exporterOwner.dispose()
   })
 }
 
-export function registerAnalyzeCommand(context: Plugin.Context, host: WlibHost) {
+export function registerAnalyzeCommand(context: Plugin.Context, host: WlibHost, ledger: ConversationUsage) {
   registerSlashCommand(host, {
     name: ANALYZE_COMMAND_ID,
     title: "Analyze Session Tokens",
@@ -1033,7 +871,7 @@ export function registerAnalyzeCommand(context: Plugin.Context, host: WlibHost) 
       // Resolve the current session ID from the v2 router, then open the dialog.
       const route = context.ui.router.current()
       const resolvedSessionID = route.type === "session" ? route.sessionID : undefined
-      openAnalyze(context, host, resolvedSessionID ?? "")
+      openAnalyze(host, resolvedSessionID ?? "", ledger)
     },
   })
 }
